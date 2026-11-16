@@ -3,7 +3,7 @@
   <node pkg="two_stream" type="ros_yolo_node" name="ros_yolo_node" output="screen">
     <param name="use_gpu" value="true"/>
     <param name="show_window" value="true"/>
-    <param name="triangulate" value="false"/>
+    <param name="triangulate" value="true"/>
     <!-- true: Odometry 分别匹配 RGB/IR；false: 还要求匹配 LiDAR。 -->
     <param name="camera_only" value="false"/>
 

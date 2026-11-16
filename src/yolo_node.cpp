@@ -222,6 +222,8 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     }
     ROS_INFO_STREAM("ros_yolo output topic  : " << outputTopic_);
 
+    if (!cameraOnly_ && planeFilterConfig_.enabled)
+        planeFilterThread_ = std::thread(&YoloNode::planeFilterLoop, this);
     processingThread_ = std::thread(&YoloNode::processingLoop, this);
 }
 
@@ -239,6 +241,59 @@ YoloNode::~YoloNode()
     if (processingThread_.joinable())
     {
         processingThread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(planeFilterMutex_);
+        planeFilterStopping_ = true;
+    }
+    planeFilterCondition_.notify_all();
+    if (planeFilterThread_.joinable())
+    {
+        planeFilterThread_.join();
+    }
+}
+
+std::shared_future<sensor_msgs::PointCloud2ConstPtr> YoloNode::enqueuePlaneFilter(
+    const sensor_msgs::PointCloud2ConstPtr& cloudMsg)
+{
+    if (!cloudMsg) return {};
+    auto promise = std::make_shared<std::promise<sensor_msgs::PointCloud2ConstPtr>>();
+    auto result = promise->get_future().share();
+    {
+        std::lock_guard<std::mutex> lock(planeFilterMutex_);
+        if (planeFilterStopping_)
+            throw std::runtime_error("plane filter thread is stopping");
+        planeFilterQueue_.push_back(PlaneFilterJob{cloudMsg, std::move(promise)});
+    }
+    planeFilterCondition_.notify_one();
+    return result;
+}
+
+void YoloNode::planeFilterLoop()
+{
+    while (true)
+    {
+        PlaneFilterJob job;
+        {
+            std::unique_lock<std::mutex> lock(planeFilterMutex_);
+            planeFilterCondition_.wait(lock, [this]() {
+                return planeFilterStopping_ || !planeFilterQueue_.empty();
+            });
+            if (planeFilterStopping_ && planeFilterQueue_.empty()) return;
+            job = std::move(planeFilterQueue_.front());
+            planeFilterQueue_.pop_front();
+        }
+
+        try
+        {
+            sensor_msgs::PointCloud2ConstPtr filtered(
+                new sensor_msgs::PointCloud2(filterLargePlanes(*job.cloud, planeFilterConfig_)));
+            job.result->set_value(std::move(filtered));
+        }
+        catch (...)
+        {
+            job.result->set_exception(std::current_exception());
+        }
     }
 }
 
@@ -362,7 +417,10 @@ void YoloNode::processingLoop()
         const auto processingStartedAt = std::chrono::steady_clock::now();
         try
         {
-            processImagePair(rgb, ir, lidar, anchorStamp, worldFromBody);
+            std::shared_future<sensor_msgs::PointCloud2ConstPtr> planeFilteredCloud;
+            if (planeFilterConfig_.enabled && lidar)
+                planeFilteredCloud = enqueuePlaneFilter(lidar);
+            processImagePair(rgb, ir, lidar, planeFilteredCloud, anchorStamp, worldFromBody);
         }
         catch (const cv_bridge::Exception& e)
         {
@@ -509,6 +567,7 @@ void YoloNode::odometryCallback(const nav_msgs::OdometryConstPtr& message)
 BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
     const std::vector<Detection>& detections,
     const sensor_msgs::PointCloud2ConstPtr& cloudMsg,
+    const std::shared_future<sensor_msgs::PointCloud2ConstPtr>& planeFilteredCloud,
     std::vector<BodyFrustum>& frustums)
 {
     frustums.assign(detections.size(), BodyFrustum{});
@@ -571,13 +630,16 @@ BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
     {
         if (planeFilterConfig_.enabled)
         {
-            // 每帧在完整 body 点云上过滤一次平面，再供所有视锥体共用。
-            const sensor_msgs::PointCloud2 cleaned = filterLargePlanes(*cloudMsg, planeFilterConfig_);
+            if (!planeFilteredCloud.valid())
+                throw std::runtime_error("missing plane-filter result for the current LiDAR frame");
+            const sensor_msgs::PointCloud2ConstPtr& cleaned = planeFilteredCloud.get();
+            if (!cleaned)
+                throw std::runtime_error("plane filter returned an empty message pointer");
             ROS_INFO_STREAM_THROTTLE(2.0, "Global plane filter: "
                 << static_cast<std::uint64_t>(cloudMsg->width) * cloudMsg->height
-                << " -> " << cleaned.width << " points");
+                << " -> " << cleaned->width << " points");
             planeFilteredPointCloudPub_.publish(cleaned);
-            result = filterPointCloudBatch(cleaned, frustums);
+            result = filterPointCloudBatch(*cleaned, frustums);
         }
         else
         {
@@ -598,6 +660,7 @@ BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
 void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
                                 const sensor_msgs::ImageConstPtr& irMsg,
                                 const sensor_msgs::PointCloud2ConstPtr& lidarMsg,
+                                const std::shared_future<sensor_msgs::PointCloud2ConstPtr>& planeFilteredCloud,
                                 const ros::Time& frameStamp,
                                 const BodyPose& worldFromBody)
 {
@@ -653,6 +716,14 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
         ROS_WARN_STREAM_THROTTLE(1.0, "Rectification disabled for this frame: " << e.what());
     }
 
+    std::future<FeatureMatchResult> featureMatchFuture;
+    if (triangulate_)
+    {
+        featureMatchFuture = std::async(std::launch::async, [this, &rgbImage, &irImage]() {
+            return extractAndMatchFeatures(rgbImage, irImage);
+        });
+    }
+
     std::vector<Detection> detections = detector_->detect(  //目标检测推理
         rgbAligned,
         irImage,
@@ -665,7 +736,7 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
 
     std::vector<BodyFrustum> frustums;
     const BatchedPointCloudResult pointCloud =
-        filterAndPublishPointClouds(detectionsOnRgb, lidarMsg, frustums);
+        filterAndPublishPointClouds(detectionsOnRgb, lidarMsg, planeFilteredCloud, frustums);
 
     std::vector<ByteTrack3DDetection> trackerInput;
     trackerInput.reserve(detectionsOnRgb.size());
@@ -751,105 +822,63 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
 
     if (triangulate_)
     {
-    
-    //-------------------------------lightglue--------------------------------
-    const int width = configs_->superpoint_lightglue_config.image_width;
-    const int height = configs_->superpoint_lightglue_config.image_height;
-    // 使用的是RGB原图和IR原图进行的特征点匹配
+        FeatureMatchResult featureResult = featureMatchFuture.get();
+        auto& rgbFeatures = featureResult.rgbFeatures;
+        auto& irFeatures = featureResult.irFeatures;
+        auto& rgbScores = featureResult.rgbScores;
+        auto& irScores = featureResult.irScores;
+        auto& matches = featureResult.matches;
+        const std::vector<cv::DMatch> fullImageMatches = matches;
+
+        const double scale_x0 = static_cast<double>(rgbImage.cols) /
+                                static_cast<double>(configs_->superpoint_lightglue_config.image_width);
+        const double scale_y0 = static_cast<double>(rgbImage.rows) /
+                                static_cast<double>(configs_->superpoint_lightglue_config.image_height);
+        const double scale_x1 = static_cast<double>(irImage.cols) /
+                                static_cast<double>(configs_->superpoint_lightglue_config.image_width);
+        const double scale_y1 = static_cast<double>(irImage.rows) /
+                                static_cast<double>(configs_->superpoint_lightglue_config.image_height);
+
+        filterMatchesByDetections(rgbFeatures,
+                                  irFeatures,
+                                  detectionsOnRgb,
+                                  detections,
+                                  scale_x0,
+                                  scale_y0,
+                                  scale_x1,
+                                  scale_y1,
+                                  matches);
+
     cv::Mat img0_original = rgbImage;
     cv::Mat img1_original = irImage;
-
-    cv::Mat img0_gray, img1_gray;
-    if (img0_original.channels() == 3)
-    {
-        cv::cvtColor(img0_original, img0_gray, cv::COLOR_BGR2GRAY);
-    }
-    else
-    {
-        img0_gray = img0_original;
-    }
-
-    if (img1_original.channels() == 3)
-    {
-        cv::cvtColor(img1_original, img1_gray, cv::COLOR_BGR2GRAY);
-    }
-    else
-    {
-        img1_gray = img1_original;
-    }
-
-    cv::Mat img0_infer, img1_infer;
-    cv::resize(img0_gray, img0_infer, cv::Size(width, height));
-    cv::resize(img1_gray, img1_infer, cv::Size(width, height));
-
-    superpoint_->infer(img0_infer, feature_points0, feature_scores0);
-    superpoint_->infer(img1_infer, feature_points1, feature_scores1);
-
-    // 计算特征点坐标从推理图像坐标系到原始图像坐标系的缩放比例
-    const double scale_x0 = static_cast<double>(img0_original.cols) / static_cast<double>(img0_infer.cols);
-    const double scale_y0 = static_cast<double>(img0_original.rows) / static_cast<double>(img0_infer.rows);
-    const double scale_x1 = static_cast<double>(img1_original.cols) / static_cast<double>(img1_infer.cols);
-    const double scale_y1 = static_cast<double>(img1_original.rows) / static_cast<double>(img1_infer.rows);
-
-    Eigen::Matrix<double, 258, Eigen::Dynamic> filtered_feature_points0;
-    Eigen::Matrix<double, 258, Eigen::Dynamic> filtered_feature_points1;
-    Eigen::Matrix<double, 1, Eigen::Dynamic> filtered_feature_scores0;
-    Eigen::Matrix<double, 1, Eigen::Dynamic> filtered_feature_scores1;
-
-    // 筛选特征点，仅保留落在检测框内的特征点
-    // 这里的scale_x0有冗余操作的可能，后续进行优化
-    filterFeaturesByDetections(feature_points0,
-                               feature_scores0,
-                               detectionsOnRgb,
-                               scale_x0,
-                               scale_y0,
-                               filtered_feature_points0,
-                               filtered_feature_scores0);
-    filterFeaturesByDetections(feature_points1,
-                               feature_scores1,
-                               detections,
-                               scale_x1,
-                               scale_y1,
-                               filtered_feature_points1,
-                               filtered_feature_scores1);
-
-    lightglue_matches_.clear();
-    if (filtered_feature_points0.cols() > 0 && filtered_feature_points1.cols() > 0)
-    {
-        superpointLightglue_->matching_points(filtered_feature_points0, filtered_feature_points1, lightglue_matches_);
-    }
-
     cv::Mat match_image;
     std::vector<cv::KeyPoint> keypoints0, keypoints1;
-    // 将位于框内的特征点坐标从推理图像坐标系转换回原始图像坐标系，并创建 OpenCV KeyPoint 对象
-    for (size_t i = 0; i < filtered_feature_points0.cols(); ++i) {
-        double score = filtered_feature_scores0(0, i);
-        double x = filtered_feature_points0(0, i) * scale_x0;
-        double y = filtered_feature_points0(1, i) * scale_y0;
+    for (size_t i = 0; i < rgbFeatures.cols(); ++i) {
+        double score = rgbScores(0, i);
+        double x = rgbFeatures(0, i) * scale_x0;
+        double y = rgbFeatures(1, i) * scale_y0;
         keypoints0.emplace_back(x, y, 8, -1, score);
     }
-    for (size_t i = 0; i < filtered_feature_points1.cols(); ++i) {
-        double score = filtered_feature_scores1(0, i);
-        double x = filtered_feature_points1(0, i) * scale_x1;
-        double y = filtered_feature_points1(1, i) * scale_y1;
+    for (size_t i = 0; i < irFeatures.cols(); ++i) {
+        double score = irScores(0, i);
+        double x = irFeatures(0, i) * scale_x1;
+        double y = irFeatures(1, i) * scale_y1;
         keypoints1.emplace_back(x, y, 8, -1, score); //特征点大小设置为8，方向和响应暂时不使用，保留原始得分作为响应值
     }
 
     // Filter matches and localize detections in the stereo module.
     const StereoLocalizationResult localization = stereoLocalizer_->localize(
-        keypoints0, keypoints1, lightglue_matches_, detectionsOnRgb);
-    lightglue_matches_ = localization.filteredMatches;
+        keypoints0, keypoints1, matches, detectionsOnRgb);
+    matches = localization.filteredMatches;
     perDetectionWeightedPoints = localization.pointsBody;
 
-    if (keypoints0.size() > 0 && keypoints1.size() > 0 && !lightglue_matches_.empty()) {
-        cv::drawMatches(img0_original, keypoints0, img1_original, keypoints1, lightglue_matches_, match_image,
-                    cv::Scalar(0, 255, 0), cv::Scalar(255, 0, 0), std::vector<char>(),
-                    cv::DrawMatchesFlags::NOT_DRAW_SINGLE_POINTS);
-        if (showWindow_)
-        {
-            cv::imshow("match_image_original_resolution", match_image);
-            cv::waitKey(1);
-        }
+    if (showWindow_)
+    {
+        cv::drawMatches(img0_original, keypoints0, img1_original, keypoints1, fullImageMatches, match_image,
+                        cv::Scalar(0, 255, 0), cv::Scalar(255, 0, 0), std::vector<char>(),
+                        cv::DrawMatchesFlags::DEFAULT);
+        cv::imshow("match_image_original_resolution", match_image);
+        cv::waitKey(1);
     }
     //----------------------------------------------------------------
 
@@ -1020,53 +1049,81 @@ std::vector<Detection> YoloNode::remapDetectionsToOriginalRgb(const std::vector<
     return remapped;
 }
 
-void YoloNode::filterFeaturesByDetections(const Eigen::Matrix<double, 258, Eigen::Dynamic>& features,
-                                          const Eigen::Matrix<double, 1, Eigen::Dynamic>& scores,
-                                          const std::vector<Detection>& detections,
-                                          double scaleX,
-                                          double scaleY,
-                                          Eigen::Matrix<double, 258, Eigen::Dynamic>& filteredFeatures,
-                                          Eigen::Matrix<double, 1, Eigen::Dynamic>& filteredScores) const
+YoloNode::FeatureMatchResult YoloNode::extractAndMatchFeatures(const cv::Mat& rgbImage,
+                                                               const cv::Mat& irImage)
 {
-    if (features.cols() <= 0 || scores.cols() <= 0 || detections.empty())
+    const int width = configs_->superpoint_lightglue_config.image_width;
+    const int height = configs_->superpoint_lightglue_config.image_height;
+    cv::Mat rgbGray, irGray;
+    if (rgbImage.channels() == 3)
     {
-        filteredFeatures.resize(258, 0);
-        filteredScores.resize(1, 0);
-        return;
+        cv::cvtColor(rgbImage, rgbGray, cv::COLOR_BGR2GRAY);
+    }
+    else
+    {
+        rgbGray = rgbImage;
+    }
+    if (irImage.channels() == 3)
+    {
+        cv::cvtColor(irImage, irGray, cv::COLOR_BGR2GRAY);
+    }
+    else
+    {
+        irGray = irImage;
     }
 
-    std::vector<int> keepIndices;
-    keepIndices.reserve(static_cast<size_t>(features.cols()));
+    cv::Mat rgbInfer, irInfer;
+    cv::resize(rgbGray, rgbInfer, cv::Size(width, height));
+    cv::resize(irGray, irInfer, cv::Size(width, height));
 
-    for (int col = 0; col < features.cols(); ++col)
+    FeatureMatchResult result;
+    if (!superpoint_->infer(rgbInfer, result.rgbFeatures, result.rgbScores) ||
+        !superpoint_->infer(irInfer, result.irFeatures, result.irScores))
     {
-        // std::lround 用于将浮点数四舍五入到最近的整数，features(0, col) 和 features(1, col) 是特征点的坐标，乘以 scaleX 和 scaleY 将其从推理图像坐标系转换回原始图像坐标系
-        const int xOriginal = static_cast<int>(std::lround(features(0, col) * scaleX));
-        const int yOriginal = static_cast<int>(std::lround(features(1, col) * scaleY));
+        return FeatureMatchResult{};
+    }
+    if (result.rgbFeatures.cols() > 0 && result.irFeatures.cols() > 0)
+    {
+        superpointLightglue_->matching_points(result.rgbFeatures, result.irFeatures, result.matches);
+    }
+    return result;
+}
 
-        bool insideAnyBox = false;
-        for (const auto& det : detections)
+void YoloNode::filterMatchesByDetections(
+    const Eigen::Matrix<double, 258, Eigen::Dynamic>& rgbFeatures,
+    const Eigen::Matrix<double, 258, Eigen::Dynamic>& irFeatures,
+    const std::vector<Detection>& rgbDetections,
+    const std::vector<Detection>& irDetections,
+    double rgbScaleX,
+    double rgbScaleY,
+    double irScaleX,
+    double irScaleY,
+    std::vector<cv::DMatch>& matches) const
+{
+    const auto insideAnyDetection = [](const Eigen::Matrix<double, 258, Eigen::Dynamic>& features,
+                                       int featureIndex,
+                                       double scaleX,
+                                       double scaleY,
+                                       const std::vector<Detection>& detections) {
+        if (featureIndex < 0 || featureIndex >= features.cols()) return false;
+        const cv::Point point(
+            static_cast<int>(std::lround(features(0, featureIndex) * scaleX)),
+            static_cast<int>(std::lround(features(1, featureIndex) * scaleY)));
+        for (const auto& detection : detections)
         {
-            if (det.box.contains(cv::Point(xOriginal, yOriginal)))
-            {
-                insideAnyBox = true;
-                break;
-            }
+            if (detection.box.contains(point)) return true;
         }
+        return false;
+    };
 
-        if (insideAnyBox)
-        {
-            keepIndices.push_back(col);
-        }
-    }
-
-    filteredFeatures.resize(258, keepIndices.size());
-    filteredScores.resize(1, keepIndices.size());
-    for (int i = 0; i < static_cast<int>(keepIndices.size()); ++i)
-    {
-        filteredFeatures.col(i) = features.col(keepIndices[i]);
-        filteredScores(0, i) = scores(0, keepIndices[i]);
-    }
+    matches.erase(std::remove_if(matches.begin(), matches.end(),
+                                 [&](const cv::DMatch& match) {
+                                     return !insideAnyDetection(rgbFeatures, match.queryIdx,
+                                                                rgbScaleX, rgbScaleY, rgbDetections) ||
+                                            !insideAnyDetection(irFeatures, match.trainIdx,
+                                                                irScaleX, irScaleY, irDetections);
+                                 }),
+                  matches.end());
 }
 
 void YoloNode::publishCvImage(const cv::Mat& image, const ros::Time& stamp)

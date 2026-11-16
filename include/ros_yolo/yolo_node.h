@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,6 +51,15 @@ private:
         }
     };
 
+    struct FeatureMatchResult
+    {
+        Eigen::Matrix<double, 258, Eigen::Dynamic> rgbFeatures;
+        Eigen::Matrix<double, 258, Eigen::Dynamic> irFeatures;
+        Eigen::Matrix<double, 1, Eigen::Dynamic> rgbScores;
+        Eigen::Matrix<double, 1, Eigen::Dynamic> irScores;
+        std::vector<cv::DMatch> matches;
+    };
+
     static BodyPose poseFromOdometry(const nav_msgs::Odometry& message);
     static cv::Mat toBgrImage(const sensor_msgs::ImageConstPtr& msg);
     void loadCameraCalibration();
@@ -59,20 +69,27 @@ private:
     void lidarCallback(const sensor_msgs::PointCloud2ConstPtr& message);
     void odometryCallback(const nav_msgs::OdometryConstPtr& message);
     void processingLoop();
+    std::shared_future<sensor_msgs::PointCloud2ConstPtr> enqueuePlaneFilter(
+        const sensor_msgs::PointCloud2ConstPtr& cloudMsg);
+    void planeFilterLoop();
     void processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
                           const sensor_msgs::ImageConstPtr& irMsg,
                           const sensor_msgs::PointCloud2ConstPtr& lidarMsg,
+                          const std::shared_future<sensor_msgs::PointCloud2ConstPtr>& planeFilteredCloud,
                           const ros::Time& anchorStamp,
                           const BodyPose& worldFromBody);
+    FeatureMatchResult extractAndMatchFeatures(const cv::Mat& rgbImage, const cv::Mat& irImage);
     std::vector<Detection> remapDetectionsToOriginalRgb(const std::vector<Detection>& detections,
                                                         const cv::Size& rgbSize) const;
-    void filterFeaturesByDetections(const Eigen::Matrix<double, 258, Eigen::Dynamic>& features,
-                                    const Eigen::Matrix<double, 1, Eigen::Dynamic>& scores,
-                                    const std::vector<Detection>& detections,
-                                    double scaleX,
-                                    double scaleY,
-                                    Eigen::Matrix<double, 258, Eigen::Dynamic>& filteredFeatures,
-                                    Eigen::Matrix<double, 1, Eigen::Dynamic>& filteredScores) const;
+    void filterMatchesByDetections(const Eigen::Matrix<double, 258, Eigen::Dynamic>& rgbFeatures,
+                                   const Eigen::Matrix<double, 258, Eigen::Dynamic>& irFeatures,
+                                   const std::vector<Detection>& rgbDetections,
+                                   const std::vector<Detection>& irDetections,
+                                   double rgbScaleX,
+                                   double rgbScaleY,
+                                   double irScaleX,
+                                   double irScaleY,
+                                   std::vector<cv::DMatch>& matches) const;
     void publishCvImage(const cv::Mat& image, const ros::Time& stamp);
     void publishClusterBoundingBoxes(const std::vector<OrientedBounds>& bounds,
                                      const std::vector<bool>& valid,
@@ -81,6 +98,7 @@ private:
     BatchedPointCloudResult filterAndPublishPointClouds(
         const std::vector<Detection>& detections,
         const sensor_msgs::PointCloud2ConstPtr& cloudMsg,
+        const std::shared_future<sensor_msgs::PointCloud2ConstPtr>& planeFilteredCloud,
         std::vector<BodyFrustum>& frustums);
 
 private:
@@ -110,6 +128,16 @@ private:
     std::size_t syncQueueSize_{10};
     bool stopping_{false};
     std::thread processingThread_;
+    struct PlaneFilterJob
+    {
+        sensor_msgs::PointCloud2ConstPtr cloud;
+        std::shared_ptr<std::promise<sensor_msgs::PointCloud2ConstPtr>> result;
+    };
+    std::mutex planeFilterMutex_;
+    std::condition_variable planeFilterCondition_;
+    std::deque<PlaneFilterJob> planeFilterQueue_;
+    bool planeFilterStopping_{false};
+    std::thread planeFilterThread_;
 
     std::unique_ptr<YoloDetector> detector_;
     std::vector<std::string> classNames_;
@@ -164,9 +192,6 @@ private:
 
     std::shared_ptr<SuperPoint> superpoint_;
     std::shared_ptr<SuperPointLightGlue> superpointLightglue_;
-    Eigen::Matrix<double, 258, Eigen::Dynamic> feature_points0, feature_points1;
-    Eigen::Matrix<double, 1, Eigen::Dynamic> feature_scores0, feature_scores1;
-    std::vector<cv::DMatch> lightglue_matches_;
 
 };
 }  // namespace ros_yolo
