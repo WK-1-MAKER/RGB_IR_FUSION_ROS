@@ -61,7 +61,7 @@ Odometry；推理与跟踪在唯一处理线程中串行执行。
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
 | `lidar_topic` | `/fusion/points` | 输入 `sensor_msgs/PointCloud2` |
-| `filtered_point_cloud_topic` | `/fusion/points_filtered` | 逐目标输出过滤点云 |
+| `filtered_point_cloud_topic` | `/fusion/points_filtered` | 逐帧输出各视锥体的并集点云 |
 | `odometry_topic` | `/Odometry` | 处理时间锚点，要求 `frame_id=camera_init` |
 | `camera_only` | `false` | 开启后只订阅 RGB、IR、Odometry |
 | `sync_queue_size` | `10` | 每路传感器缓存和 Odometry 队列容量 |
@@ -77,13 +77,6 @@ Odometry 锚点并打印原因，成功匹配不打印同步日志。缓存不�
 `d_body = R_body_rgb * d_rgb`，公共起点为 `t_body_rgb`。
 由相邻射线构造四个侧面，保留侧面以内且位于 RGB 相机前方的点。
 输入点云必须已在配置的 body 坐标系中，节点不执行 TF 变换。
-
-每个检测框在输出话题上单独发布一条点云消息，无命中点时发布空点云；
-没有检测框时不发布。输出保持输入的时间戳、frame_id、fields 和保留点的完整
 原始字节（包括 intensity、ring 等），整理为 `height=1` 的非组织点云。
 支持 FLOAT32/FLOAT64 的 x/y/z、行填充和大小端数据。
-多个框的视锥体重叠时，同一点可出现在多个输出消息中；标准 PointCloud2
-暂不携带目标 ID。该功能独立于 `triangulate` 开关。
-
-当前仅进行角度过滤，没有远裁面，同方向的目标后方背景仍可能保留；
-点云聚类和基于点云的目标定位留待后续实现。
+标准 PointCloud2 暂不携带目标 ID。该功能独立于 `triangulate` 开关。

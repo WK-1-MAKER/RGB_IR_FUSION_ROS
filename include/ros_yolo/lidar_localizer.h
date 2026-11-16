@@ -7,18 +7,38 @@
 
 namespace ros_yolo
 {
+struct PlaneFilterConfig
+{
+    bool enabled = true;
+    double distance_threshold = 0.03;
+    double angle_tolerance_deg = 15.0;
+    int max_iterations = 100;
+    int max_planes_per_direction = 4;
+    int min_inliers = 100;
+    double component_tolerance = 0.5;
+    double ground_max_z = -0.3;  // Plane height at the body origin, metres.
+    double ceiling_min_z = 1.5;  // Horizontal planes above this height are ceiling candidates.
+    double ground_min_span = 2.0;
+    double ground_min_area = 4.0;
+    double wall_min_width = 2.0;
+    double wall_min_height = 1.5;
+    double wall_min_area = 3.0;
+};
+
+void validatePlaneFilterConfig(const PlaneFilterConfig& config);
+// Marks only inliers in connected, sufficiently large horizontal/vertical plane regions.
+// Input/output indices refer to the complete body-frame point cloud before frustum filtering.
+std::vector<bool> largePlanePointMask(const std::vector<cv::Vec3d>& points,
+                                     const PlaneFilterConfig& config);
+
 struct EuclideanClusterConfig
 {
     double cluster_tolerance = 0.5;
     std::size_t min_cluster_size = 3;
     std::size_t max_cluster_size = 100000;
-};
-
-struct LidarLocalizationResult
-{
-    bool valid = false;
-    cv::Vec3d centroid_body{0.0, 0.0, 0.0};
-    std::vector<std::size_t> cluster_point_indices;
+    double max_box_length = 1.0;  // Local Y extent, perpendicular to local X (metres).
+    double max_box_width = 1.0;   // Local X extent, toward the body origin (metres).
+    double max_box_height = 2.0;  // Local Z extent (metres).
 };
 
 struct AxisAlignedBounds
@@ -29,6 +49,29 @@ struct AxisAlignedBounds
 
 // Computes tight bounds along the axes of the points' coordinate frame.
 AxisAlignedBounds axisAlignedBounds(const std::vector<cv::Vec3d>& points);
+
+struct OrientedBounds
+{
+    cv::Vec3d origin{0.0, 0.0, 0.0};  // Cluster centroid in body coordinates.
+    cv::Matx33d rotation = cv::Matx33d::eye();  // Local box axes expressed in body coordinates.
+    AxisAlignedBounds local_bounds;
+
+    cv::Vec3d corner(std::size_t index) const;
+    cv::Vec3d center() const;
+};
+
+// Local +X points horizontally from the cluster centroid toward the body origin.
+// Local +Z is body +Z, and +Y = +Z cross +X. Zero horizontal direction throws
+// std::domain_error; empty/nonfinite input throws std::invalid_argument.
+OrientedBounds sensorFacingBounds(const std::vector<cv::Vec3d>& points);
+
+struct LidarLocalizationResult
+{
+    bool valid = false;
+    cv::Vec3d centroid_body{0.0, 0.0, 0.0};
+    std::vector<std::size_t> cluster_point_indices;
+    OrientedBounds bounds_body;
+};
 
 class LidarLocalizer
 {

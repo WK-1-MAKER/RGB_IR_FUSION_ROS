@@ -1,0 +1,5 @@
+# Oriented cluster-box size limits in metres.
+# Length is local Y, width is local X, and height is local Z.
+cluster_max_box_length: 1.2
+cluster_max_box_width: 1.2
+cluster_max_box_height: 2.5

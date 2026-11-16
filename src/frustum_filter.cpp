@@ -71,10 +71,58 @@ void validateCloudLayout(const sensor_msgs::PointCloud2& cloud)
 
 }  // namespace
 
+sensor_msgs::PointCloud2 filterLargePlanes(const sensor_msgs::PointCloud2& cloud,
+                                          const PlaneFilterConfig& config)
+{
+    if (!config.enabled) return cloud;
+    sensor_msgs::PointCloud2 filtered = makeEmptyFilteredCloud(cloud);
+    if (cloud.width == 0 || cloud.height == 0) return filtered;
+    validateCloudLayout(cloud);
+    const auto& x = coordinateField(cloud, "x");
+    const auto& y = coordinateField(cloud, "y");
+    const auto& z = coordinateField(cloud, "z");
+    const uint16_t marker = 1;
+    const bool hostBigEndian = *reinterpret_cast<const uint8_t*>(&marker) == 0;
+    const bool swap = hostBigEndian != cloud.is_bigendian;
+    std::vector<cv::Vec3d> points;
+    std::vector<std::size_t> offsets;
+    const std::size_t count = static_cast<std::size_t>(cloud.width) * cloud.height;
+    points.reserve(count);
+    offsets.reserve(count);
+    for (uint32_t row = 0; row < cloud.height; ++row)
+    {
+        for (uint32_t column = 0; column < cloud.width; ++column)
+        {
+            const std::size_t offset = static_cast<std::size_t>(row) * cloud.row_step +
+                                       static_cast<std::size_t>(column) * cloud.point_step;
+            const uint8_t* record = cloud.data.data() + offset;
+            const cv::Vec3d point(readCoordinate(record, x, swap),
+                                  readCoordinate(record, y, swap),
+                                  readCoordinate(record, z, swap));
+            if (!std::isfinite(point[0]) || !std::isfinite(point[1]) || !std::isfinite(point[2])) continue;
+            points.push_back(point);
+            offsets.push_back(offset);
+        }
+    }
+    const std::vector<bool> removed = largePlanePointMask(points, config);
+    filtered.data.reserve(cloud.data.size());
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        if (removed[i]) continue;
+        if (filtered.data.size() > std::numeric_limits<uint32_t>::max() - cloud.point_step)
+            throw std::overflow_error("Plane-filtered PointCloud2 exceeds row_step capacity.");
+        const uint8_t* record = cloud.data.data() + offsets[i];
+        filtered.data.insert(filtered.data.end(), record, record + cloud.point_step);
+        ++filtered.width;
+    }
+    filtered.row_step = static_cast<uint32_t>(filtered.data.size());
+    return filtered;
+}
+
 sensor_msgs::PointCloud2 filterPointCloud(const sensor_msgs::PointCloud2& cloud,
                                          const BodyFrustum& frustum)
 {
-    return filterPointCloudBatch(cloud, std::vector<BodyFrustum>{frustum}).filtered_clouds.front();
+    return filterPointCloudBatch(cloud, std::vector<BodyFrustum>{frustum}).filtered_cloud;
 }
 
 BatchedPointCloudResult filterPointCloudBatch(const sensor_msgs::PointCloud2& cloud,
@@ -82,11 +130,7 @@ BatchedPointCloudResult filterPointCloudBatch(const sensor_msgs::PointCloud2& cl
 {
     BatchedPointCloudResult result;
     result.target_point_indices.resize(frustums.size());
-    result.filtered_clouds.reserve(frustums.size());
-    for (std::size_t i = 0; i < frustums.size(); ++i)
-    {
-        result.filtered_clouds.push_back(makeEmptyFilteredCloud(cloud));
-    }
+    result.filtered_cloud = makeEmptyFilteredCloud(cloud);
     if (cloud.width == 0 || cloud.height == 0 || frustums.empty()) return result;
 
     validateCloudLayout(cloud);
@@ -96,7 +140,8 @@ BatchedPointCloudResult filterPointCloudBatch(const sensor_msgs::PointCloud2& cl
     const uint16_t marker = 1;
     const bool hostBigEndian = *reinterpret_cast<const uint8_t*>(&marker) == 0;
     const bool swap = hostBigEndian != cloud.is_bigendian;
-    for (auto& filtered : result.filtered_clouds) filtered.data.reserve(cloud.data.size());
+    auto& filtered = result.filtered_cloud;
+    filtered.data.reserve(cloud.data.size());
 
     for (uint32_t row = 0; row < cloud.height; ++row)
     {
@@ -117,26 +162,23 @@ BatchedPointCloudResult filterPointCloudBatch(const sensor_msgs::PointCloud2& cl
             }
             if (matchedTargets.empty()) continue;
 
+            if (filtered.data.size() > std::numeric_limits<uint32_t>::max() - cloud.point_step)
+            {
+                throw std::overflow_error("Filtered PointCloud2 exceeds row_step capacity.");
+            }
+            filtered.data.insert(filtered.data.end(), record, record + cloud.point_step);
+            ++filtered.width;
+
             const std::size_t candidateIndex = result.candidate_points.size();
             result.candidate_points.push_back(point);
             result.source_offsets.push_back(offset);
             for (const std::size_t target : matchedTargets)
             {
                 result.target_point_indices[target].push_back(candidateIndex);
-                auto& filtered = result.filtered_clouds[target];
-                if (filtered.data.size() > std::numeric_limits<uint32_t>::max() - cloud.point_step)
-                {
-                    throw std::overflow_error("Filtered PointCloud2 exceeds row_step capacity.");
-                }
-                filtered.data.insert(filtered.data.end(), record, record + cloud.point_step);
-                ++filtered.width;
             }
         }
     }
-    for (auto& filtered : result.filtered_clouds)
-    {
-        filtered.row_step = static_cast<uint32_t>(filtered.data.size());
-    }
+    filtered.row_step = static_cast<uint32_t>(filtered.data.size());
     return result;
 }
 }  // namespace ros_yolo

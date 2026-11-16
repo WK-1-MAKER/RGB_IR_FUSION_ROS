@@ -32,7 +32,7 @@ struct ByteTrack3DConfig
     double image_acceleration_std = 0.01;
     double aspect_acceleration_std = 0.1;
     double initial_image_velocity_scale = 0.0625;
-    double world_weight = 0.60;
+    double world_weight = 1.0;
     double world_gate = 9.21034;
 };
 

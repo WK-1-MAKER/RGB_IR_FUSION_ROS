@@ -7,6 +7,7 @@
 #include <sensor_msgs/Image.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/image_encodings.h>
+#include <std_msgs/Header.h>
 
 #include <opencv2/opencv.hpp>
 
@@ -73,14 +74,13 @@ private:
                                     Eigen::Matrix<double, 258, Eigen::Dynamic>& filteredFeatures,
                                     Eigen::Matrix<double, 1, Eigen::Dynamic>& filteredScores) const;
     void publishCvImage(const cv::Mat& image, const ros::Time& stamp);
-    void publishClusterBoundingBoxes(const std::vector<AxisAlignedBounds>& bounds,
+    void publishClusterBoundingBoxes(const std::vector<OrientedBounds>& bounds,
                                      const std::vector<bool>& valid,
                                      const std::vector<TrackAnnotation>& tracks,
-                                     const ros::Time& stamp);
+                                     const std_msgs::Header& cloudHeader);
     BatchedPointCloudResult filterAndPublishPointClouds(
         const std::vector<Detection>& detections,
         const sensor_msgs::PointCloud2ConstPtr& cloudMsg,
-        const BodyPose& worldFromBody,
         std::vector<BodyFrustum>& frustums);
 
 private:
@@ -92,6 +92,7 @@ private:
     image_transport::Publisher imagePub_;
     ros::Subscriber lidarSub_;
     ros::Publisher filteredPointCloudPub_;
+    ros::Publisher planeFilteredPointCloudPub_;
     ros::Publisher frustumRaysPub_;  // 临时 RViz 可视化。
     ros::Publisher clusterBoundingBoxesPub_;
     ros::Subscriber odometrySub_;
@@ -120,6 +121,7 @@ private:
     std::string outputTopic_;
     std::string lidarTopic_;
     std::string filteredPointCloudTopic_;
+    std::string planeFilteredPointCloudTopic_;
     std::string clusterBoundingBoxesTopic_;
     std::string config_path_;
     std::string model_dir_;
@@ -127,6 +129,7 @@ private:
     std::unique_ptr<StereoLocalizer> stereoLocalizer_;
     std::unique_ptr<BYTETracker3D> tracker_;
     std::unique_ptr<LidarLocalizer> lidarLocalizer_;
+    PlaneFilterConfig planeFilterConfig_;
     double clusterTolerance_{};
     int clusterMinSize_{};
     int clusterMaxSize_{};

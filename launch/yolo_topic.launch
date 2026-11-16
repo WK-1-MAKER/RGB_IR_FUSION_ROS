@@ -11,13 +11,16 @@
     <param name="class_names_path" value="$(find two_stream)/models/llvip.names"/>
 
     <param name="config_path" value="$(find two_stream)/config/config.yaml"/>
+    <param name="bbox_size_config" value="$(find two_stream)/config/bbox_size.yaml"/>
     <param name="model_dir" value="$(find two_stream)/weights"/>
 
     <param name="rgb_topic" value="/camera/color/image_raw"/>
     <param name="ir_topic" value="/pub_ir"/>
     <param name="lidar_topic" value="/cloud_undistorted"/>
     <param name="filtered_point_cloud_topic" value="/fusion/points_filtered"/>
-    <!-- camera_init 下所选聚类簇的轴对齐包围盒及跟踪编号。 -->
+    <!-- 整帧去除大平面后的点云，尚未进行视锥体裁剪。 -->
+    <param name="plane_filtered_point_cloud_topic" value="/fusion/points_plane_filtered"/>
+    <!-- 输入点云坐标系下、局部 +X 水平朝向自车的聚类包围盒及跟踪编号。 -->
     <param name="cluster_bounding_boxes_topic" value="/fusion/cluster_boxes"/>
     <param name="odometry_topic" value="/Odometry"/>
     <!-- 各传感器缓存及 Odometry 锚点队列的最大长度。 -->
@@ -28,10 +31,29 @@
     <param name="input_height" value="640"/>
     <param name="conf_threshold" value="0.30"/>
     <param name="iou_threshold" value="0.40"/>
+    <!-- 完整自车系点云的平面过滤：RANSAC + Z 方向约束 + 连通区域尺度约束。 -->
+    <param name="plane_filter_enabled" value="true"/>
+    <param name="plane_distance_threshold" value="0.3"/> <!-- 点到平面的最大距离，m。 -->
+    <param name="plane_angle_tolerance_deg" value="15.0"/> <!-- 水平/竖直方向容差，度。 -->
+    <param name="plane_max_iterations" value="100"/>
+    <param name="plane_max_planes_per_direction" value="10"/> <!-- 水平面（地面/天花板合计）、竖直墙面各最多检查4个候选，包括被拒绝的候选。 -->
+    <param name="plane_min_inliers" value="50"/> <!-- 单个连通平面区域最少点数。 -->
+    <param name="plane_component_tolerance" value="0.5"/> <!-- 共面点连通距离，m。 -->
+    <param name="plane_ground_max_z" value="-0.3"/> <!-- 地面在自车原点处的高度上限，m。 -->
+    <param name="plane_ceiling_min_z" value="1.5"/> <!-- 天花板在自车原点处的高度下限，m；中间高度的水平面保留。 -->
+    <param name="plane_ground_min_span" value="2.0"/> <!-- 地面/天花板投影两个方向的最小跨度，m。 -->
+    <param name="plane_ground_min_area" value="2.25"/> <!-- 地面/天花板投影凸包最小面积，m²。 -->
+    <param name="plane_wall_min_width" value="1.5"/> <!-- 墙面最小水平跨度，m。 -->
+    <param name="plane_wall_min_height" value="1.0"/> <!-- 墙面最小竖向跨度，m。 -->
+    <param name="plane_wall_min_area" value="1.5"/> <!-- 墙面投影凸包最小面积，m²。 -->
+    <!-- 欧式聚类参数。 -->
     <param name="cluster_tolerance" value="0.50"/>
     <param name="cluster_min_size" value="3"/>
     <param name="cluster_max_size" value="100000"/>
-    <param name="track_buffer_seconds" value="3.0"/>
-    <param name="world_measurement_timeout_seconds" value="3.0"/>
+    <param name="track_buffer_seconds" value="5.0"/>
+    <param name="world_measurement_timeout_seconds" value="5.0"/>
   </node>
+
+  <node pkg="rviz" type="rviz" name="rviz"
+        args="-d $(find two_stream)/rviz/1.rviz" output="screen"/>
 </launch>

@@ -3,10 +3,12 @@
 #include "ros_yolo/camera_geometry.h"
 
 #include <visualization_msgs/MarkerArray.h>
+#include <yaml-cpp/yaml.h>
 
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -85,6 +87,9 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     pnh_.param<std::string>("filtered_point_cloud_topic",
                             filteredPointCloudTopic_,
                             "/fusion/points_filtered");
+    pnh_.param<std::string>("plane_filtered_point_cloud_topic",
+                            planeFilteredPointCloudTopic_,
+                            "/fusion/points_plane_filtered");
     pnh_.param<std::string>("cluster_bounding_boxes_topic",
                             clusterBoundingBoxesTopic_,
                             "/fusion/cluster_boxes");
@@ -117,7 +122,37 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     clusterConfig.cluster_tolerance = clusterTolerance_;
     clusterConfig.min_cluster_size = static_cast<std::size_t>(clusterMinSize_);
     clusterConfig.max_cluster_size = static_cast<std::size_t>(clusterMaxSize_);
+    std::string bboxSizeConfigPath;
+    pnh_.param<std::string>("bbox_size_config", bboxSizeConfigPath, "");
+    if (bboxSizeConfigPath.empty())
+        throw std::runtime_error("bbox_size_config must point to config/bbox_size.yaml");
+    const YAML::Node bboxSizeConfig = YAML::LoadFile(bboxSizeConfigPath);
+    if (!bboxSizeConfig["cluster_max_box_length"] ||
+        !bboxSizeConfig["cluster_max_box_width"] ||
+        !bboxSizeConfig["cluster_max_box_height"])
+    {
+        throw std::runtime_error("bbox_size_config requires cluster_max_box_length, "
+                                 "cluster_max_box_width, and cluster_max_box_height");
+    }
+    clusterConfig.max_box_length = bboxSizeConfig["cluster_max_box_length"].as<double>();
+    clusterConfig.max_box_width = bboxSizeConfig["cluster_max_box_width"].as<double>();
+    clusterConfig.max_box_height = bboxSizeConfig["cluster_max_box_height"].as<double>();
     lidarLocalizer_ = std::make_unique<LidarLocalizer>(clusterConfig);
+    pnh_.param<bool>("plane_filter_enabled", planeFilterConfig_.enabled, true);
+    pnh_.param<double>("plane_distance_threshold", planeFilterConfig_.distance_threshold, 0.03);
+    pnh_.param<double>("plane_angle_tolerance_deg", planeFilterConfig_.angle_tolerance_deg, 15.0);
+    pnh_.param<int>("plane_max_iterations", planeFilterConfig_.max_iterations, 100);
+    pnh_.param<int>("plane_max_planes_per_direction", planeFilterConfig_.max_planes_per_direction, 4);
+    pnh_.param<int>("plane_min_inliers", planeFilterConfig_.min_inliers, 100);
+    pnh_.param<double>("plane_component_tolerance", planeFilterConfig_.component_tolerance, 0.5);
+    pnh_.param<double>("plane_ground_max_z", planeFilterConfig_.ground_max_z, -0.3);
+    pnh_.param<double>("plane_ceiling_min_z", planeFilterConfig_.ceiling_min_z, 1.5);
+    pnh_.param<double>("plane_ground_min_span", planeFilterConfig_.ground_min_span, 2.0);
+    pnh_.param<double>("plane_ground_min_area", planeFilterConfig_.ground_min_area, 4.0);
+    pnh_.param<double>("plane_wall_min_width", planeFilterConfig_.wall_min_width, 2.0);
+    pnh_.param<double>("plane_wall_min_height", planeFilterConfig_.wall_min_height, 1.5);
+    pnh_.param<double>("plane_wall_min_area", planeFilterConfig_.wall_min_area, 3.0);
+    validatePlaneFilterConfig(planeFilterConfig_);
     ByteTrack3DConfig trackerConfig;
     trackerConfig.track_buffer_seconds = trackBufferSeconds_;
     trackerConfig.world_measurement_timeout_seconds = worldMeasurementTimeoutSeconds_;
@@ -149,6 +184,7 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     if (!cameraOnly_)
     {
         filteredPointCloudPub_ = nh_.advertise<sensor_msgs::PointCloud2>(filteredPointCloudTopic_, 100);
+        planeFilteredPointCloudPub_ = nh_.advertise<sensor_msgs::PointCloud2>(planeFilteredPointCloudTopic_, 1);
         frustumRaysPub_ = nh_.advertise<visualization_msgs::MarkerArray>("/fusion/frustum_rays", 1);
         clusterBoundingBoxesPub_ = nh_.advertise<visualization_msgs::MarkerArray>(clusterBoundingBoxesTopic_, 1);
     }
@@ -181,7 +217,8 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     {
         ROS_INFO_STREAM("ros_yolo subscribed cloud: " << lidarTopic_);
         ROS_INFO_STREAM("ros_yolo filtered cloud: " << filteredPointCloudTopic_);
-        ROS_INFO_STREAM("ros_yolo cluster boxes: " << clusterBoundingBoxesTopic_ << " (camera_init)");
+        ROS_INFO_STREAM("ros_yolo plane-filtered cloud: " << planeFilteredPointCloudTopic_);
+        ROS_INFO_STREAM("ros_yolo cluster boxes: " << clusterBoundingBoxesTopic_ << " (input cloud frame)");
     }
     ROS_INFO_STREAM("ros_yolo output topic  : " << outputTopic_);
 
@@ -321,6 +358,8 @@ void YoloNode::processingLoop()
             continue;
         }
 
+        // 统计实际帧处理耗时，不包含传感器匹配和队列等待。
+        const auto processingStartedAt = std::chrono::steady_clock::now();
         try
         {
             processImagePair(rgb, ir, lidar, anchorStamp, worldFromBody);
@@ -341,6 +380,11 @@ void YoloNode::processingLoop()
         {
             ROS_ERROR("Frame processing failed with an unknown exception.");
         }
+        const auto processingFinishedAt = std::chrono::steady_clock::now();
+        const double elapsedMilliseconds =
+            std::chrono::duration<double, std::milli>(processingFinishedAt - processingStartedAt).count();
+        ROS_INFO_STREAM(" processing time: "
+                        << std::fixed << std::setprecision(3) << elapsedMilliseconds << " ms");
     }
 }
 
@@ -465,20 +509,17 @@ void YoloNode::odometryCallback(const nav_msgs::OdometryConstPtr& message)
 BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
     const std::vector<Detection>& detections,
     const sensor_msgs::PointCloud2ConstPtr& cloudMsg,
-    const BodyPose& worldFromBody,
     std::vector<BodyFrustum>& frustums)
 {
-    frustums.resize(detections.size());
-    std::vector<bool> valid(detections.size(), false);
+    frustums.assign(detections.size(), BodyFrustum{});
     BatchedPointCloudResult empty;
     empty.target_point_indices.resize(detections.size());
     if (!cloudMsg) return empty;
 
-    // 射线在 camera_init 下显示；过滤仍使用 body 视锥体，显示长度不影响过滤范围。
+    // RGB 外参已将射线转到 body 系；与输入点云共用 header，显示长度不影响过滤范围。
     visualization_msgs::MarkerArray markers;
     visualization_msgs::Marker clear;
     clear.header = cloudMsg->header;
-    clear.header.frame_id = "camera_init";
     clear.action = visualization_msgs::Marker::DELETEALL;
     markers.markers.push_back(clear);
 
@@ -486,9 +527,10 @@ BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
     {
         for (std::size_t i = 0; i < detections.size(); ++i)
         {
-            if (buildBodyFrustum(detections[i].box, kRgb_, rBodyRgb_, tBodyRgb_, frustums[i]))
+            BodyFrustum frustum{};
+            if (buildBodyFrustum(detections[i].box, kRgb_, rBodyRgb_, tBodyRgb_, frustum))
             {
-                valid[i] = true;
+                frustums[i] = frustum;
                 visualization_msgs::Marker marker;
                 marker.header = clear.header;
                 marker.ns = "frustum_rays";
@@ -500,14 +542,14 @@ BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
                 marker.color.g = 1.0;
                 marker.color.a = 1.0;
                 marker.lifetime = ros::Duration(0);  // 暂停 rosbag 时保留，下一帧通过 DELETEALL 更新。
-                const cv::Vec3d originWorld = worldFromBody.transform(frustums[i].origin);
+                const cv::Vec3d& originBody = frustums[i].origin;
                 for (const auto& ray : frustums[i].rays)
                 {
                     geometry_msgs::Point start, end;
-                    start.x = originWorld[0];
-                    start.y = originWorld[1];
-                    start.z = originWorld[2];
-                    const cv::Vec3d tip = worldFromBody.transform(frustums[i].origin + 30.0 * ray);
+                    start.x = originBody[0];
+                    start.y = originBody[1];
+                    start.z = originBody[2];
+                    const cv::Vec3d tip = originBody + 30.0 * ray;
                     end.x = tip[0];
                     end.y = tip[1];
                     end.z = tip[2];
@@ -527,11 +569,23 @@ BatchedPointCloudResult YoloNode::filterAndPublishPointClouds(
     BatchedPointCloudResult result;
     try
     {
-        result = filterPointCloudBatch(*cloudMsg, frustums);
-        for (std::size_t i = 0; i < result.filtered_clouds.size(); ++i)
+        if (planeFilterConfig_.enabled)
         {
-            if (valid[i]) filteredPointCloudPub_.publish(result.filtered_clouds[i]);
+            // 每帧在完整 body 点云上过滤一次平面，再供所有视锥体共用。
+            const sensor_msgs::PointCloud2 cleaned = filterLargePlanes(*cloudMsg, planeFilterConfig_);
+            ROS_INFO_STREAM_THROTTLE(2.0, "Global plane filter: "
+                << static_cast<std::uint64_t>(cloudMsg->width) * cloudMsg->height
+                << " -> " << cleaned.width << " points");
+            planeFilteredPointCloudPub_.publish(cleaned);
+            result = filterPointCloudBatch(cleaned, frustums);
         }
+        else
+        {
+            planeFilteredPointCloudPub_.publish(cloudMsg);
+            result = filterPointCloudBatch(*cloudMsg, frustums);
+        }
+        // 每帧只发布并集；空结果也发布，以清除 RViz 中上一帧的点云。
+        filteredPointCloudPub_.publish(result.filtered_cloud);
     }
     catch (const std::exception& e)
     {
@@ -611,12 +665,12 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
 
     std::vector<BodyFrustum> frustums;
     const BatchedPointCloudResult pointCloud =
-        filterAndPublishPointClouds(detectionsOnRgb, lidarMsg, worldFromBody, frustums);
+        filterAndPublishPointClouds(detectionsOnRgb, lidarMsg, frustums);
 
     std::vector<ByteTrack3DDetection> trackerInput;
     trackerInput.reserve(detectionsOnRgb.size());
-    std::vector<AxisAlignedBounds> worldBounds(detectionsOnRgb.size());
-    std::vector<bool> validWorldBounds(detectionsOnRgb.size(), false);
+    std::vector<OrientedBounds> bodyBounds(detectionsOnRgb.size());
+    std::vector<bool> validBodyBounds(detectionsOnRgb.size(), false);
     for (std::size_t i = 0; i < detectionsOnRgb.size(); ++i)
     {
         ByteTrack3DDetection detection;
@@ -633,19 +687,15 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
                                                                   pointCloud.target_point_indices[i]);
                 if (localized.valid)
                 {
+                    // 跟踪使用通过尺寸筛选的目标簇在世界坐标系下的质心。
                     const cv::Vec3d world = worldFromBody.transform(localized.centroid_body);
                     if (std::isfinite(world[0]) && std::isfinite(world[1]))
                     {
                         detection.position = cv::Point2d(world[0], world[1]);
-                        std::vector<cv::Vec3d> worldClusterPoints;
-                        worldClusterPoints.reserve(localized.cluster_point_indices.size());
-                        for (const std::size_t candidateIndex : localized.cluster_point_indices)
-                        {
-                            worldClusterPoints.push_back(worldFromBody.transform(pointCloud.candidate_points.at(candidateIndex)));
-                        }
-                        worldBounds[i] = axisAlignedBounds(worldClusterPoints);
-                        validWorldBounds[i] = true;
                     }
+                    // 直接发布筛选时已计算的自车系包围框，避免重复计算。
+                    bodyBounds[i] = localized.bounds_body;
+                    validBodyBounds[i] = true;
                 }
             }
             catch (const std::exception& e)
@@ -690,7 +740,8 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
         }
     }
     if (hasTrackedTargets) ROS_INFO_STREAM(trackLog.str());
-    publishClusterBoundingBoxes(worldBounds, validWorldBounds, trackAnnotations, frameStamp);
+    if (lidarMsg)
+        publishClusterBoundingBoxes(bodyBounds, validBodyBounds, trackAnnotations, lidarMsg->header);
 
     std::vector<cv::Point3f> perDetectionWeightedPoints(
         detectionsOnRgb.size(),
@@ -849,17 +900,16 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
 
 }
 
-void YoloNode::publishClusterBoundingBoxes(const std::vector<AxisAlignedBounds>& bounds,
+void YoloNode::publishClusterBoundingBoxes(const std::vector<OrientedBounds>& bounds,
                                            const std::vector<bool>& valid,
                                            const std::vector<TrackAnnotation>& tracks,
-                                           const ros::Time& stamp)
+                                           const std_msgs::Header& cloudHeader)
 {
     if (cameraOnly_) return;
 
     visualization_msgs::MarkerArray markers;
     visualization_msgs::Marker clear;
-    clear.header.stamp = stamp;
-    clear.header.frame_id = "camera_init";
+    clear.header = cloudHeader;
     clear.action = visualization_msgs::Marker::DELETEALL;
     markers.markers.push_back(clear);
 
@@ -867,8 +917,8 @@ void YoloNode::publishClusterBoundingBoxes(const std::vector<AxisAlignedBounds>&
     for (std::size_t i = 0; i < count; ++i)
     {
         if (!valid[i]) continue;
-        const AxisAlignedBounds& box = bounds[i];
-        const cv::Vec3d center = (box.maximum + box.minimum) * 0.5;
+        const OrientedBounds& box = bounds[i];
+        const cv::Vec3d center = box.center();
 
         visualization_msgs::Marker boxMarker;
         boxMarker.header = clear.header;
@@ -891,10 +941,11 @@ void YoloNode::publishClusterBoundingBoxes(const std::vector<AxisAlignedBounds>&
                 if (corner & (1 << axis)) continue;
                 for (const int endpoint : {corner, corner | (1 << axis)})
                 {
+                    const cv::Vec3d vertex = box.corner(endpoint);
                     geometry_msgs::Point point;
-                    point.x = (endpoint & 1) ? box.maximum[0] : box.minimum[0];
-                    point.y = (endpoint & 2) ? box.maximum[1] : box.minimum[1];
-                    point.z = (endpoint & 4) ? box.maximum[2] : box.minimum[2];
+                    point.x = vertex[0];
+                    point.y = vertex[1];
+                    point.z = vertex[2];
                     boxMarker.points.push_back(point);
                 }
             }
@@ -911,7 +962,7 @@ void YoloNode::publishClusterBoundingBoxes(const std::vector<AxisAlignedBounds>&
         label.action = visualization_msgs::Marker::ADD;
         label.pose.position.x = center[0];
         label.pose.position.y = center[1];
-        label.pose.position.z = box.maximum[2] + 0.25;
+        label.pose.position.z = box.corner(4)[2] + 0.25;
         label.pose.orientation.w = 1.0;
         label.scale.z = 0.3;
         label.color.r = 1.0;
