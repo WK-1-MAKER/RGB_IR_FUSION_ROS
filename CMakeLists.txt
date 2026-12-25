@@ -87,6 +87,17 @@ target_link_libraries(byte_tracker_3d ${OpenCV_LIBS})
 add_library(lidar_localizer src/lidar_localizer.cpp)
 target_link_libraries(lidar_localizer ${PCL_LIBRARIES} ${OpenCV_LIBS})
 
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(test_byte_tracker_candidates tests/test_byte_tracker_candidates.cpp)
+  if(TARGET test_byte_tracker_candidates)
+    target_link_libraries(test_byte_tracker_candidates byte_tracker_3d ${GTEST_MAIN_LIBRARIES})
+  endif()
+  catkin_add_gtest(test_lidar_candidates tests/test_lidar_candidates.cpp)
+  if(TARGET test_lidar_candidates)
+    target_link_libraries(test_lidar_candidates lidar_localizer byte_tracker_3d ${GTEST_MAIN_LIBRARIES})
+  endif()
+endif()
+
 add_executable(ros_yolo_node
   src/main.cpp
   src/stereo_localizer.cpp

@@ -78,6 +78,14 @@ class LidarLocalizer
 public:
     explicit LidarLocalizer(const EuclideanClusterConfig& config);
 
+    // All size-qualified clusters, nearest body-origin centroid first. Equal
+    // distances use the smallest source offset as a deterministic tie-break.
+    std::vector<LidarLocalizationResult> localizeCandidates(
+        const std::vector<cv::Vec3d>& candidate_points,
+        const std::vector<std::size_t>& source_offsets,
+        const std::vector<std::size_t>& target_point_indices) const;
+
+    // Compatibility wrapper returning the nearest qualified cluster.
     LidarLocalizationResult localize(const std::vector<cv::Vec3d>& candidate_points,
                                      const std::vector<std::size_t>& source_offsets,
                                      const std::vector<std::size_t>& target_point_indices) const;

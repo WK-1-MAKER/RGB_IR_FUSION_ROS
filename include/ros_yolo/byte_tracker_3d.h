@@ -46,6 +46,11 @@ struct ByteTrack3DDetection
     int class_id = 0;
     cv::Point2d position{std::numeric_limits<double>::quiet_NaN(),
                          std::numeric_limits<double>::quiet_NaN()};
+    // Optional world-XY cluster centroids, ordered by increasing distance to the
+    // body origin before the world transform. Nonempty candidates take precedence
+    // over position. Each coordinate must be finite. New/unlocalized tracks use
+    // the first candidate; localized tracks select independently for each pair.
+    std::vector<cv::Point2d> candidate_positions;
 };
 
 struct ByteTrack3DResult
@@ -60,6 +65,9 @@ struct ByteTrack3DResult
     // World-plane velocity in meters per second; NaN when world state is unavailable.
     cv::Point2d velocity{std::numeric_limits<double>::quiet_NaN(),
                          std::numeric_limits<double>::quiet_NaN()};
+    // Index into this frame's detection.candidate_positions. max() means no
+    // candidate was consumed (missing observation or legacy position input).
+    std::size_t selected_candidate_index = std::numeric_limits<std::size_t>::max();
 
     // Python column order: x1,y1,x2,y2,track_id,score,class_id,detection_index,X,Y.
     std::array<double, 10> toArray() const;

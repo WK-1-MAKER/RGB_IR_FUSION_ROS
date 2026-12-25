@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace ros_yolo
 {
@@ -262,7 +263,7 @@ LidarLocalizer::LidarLocalizer(const EuclideanClusterConfig& config) : config_(c
     }
 }
 
-LidarLocalizationResult LidarLocalizer::localize(
+std::vector<LidarLocalizationResult> LidarLocalizer::localizeCandidates(
     const std::vector<cv::Vec3d>& candidate_points,
     const std::vector<std::size_t>& source_offsets,
     const std::vector<std::size_t>& target_point_indices) const
@@ -271,7 +272,7 @@ LidarLocalizationResult LidarLocalizer::localize(
     {
         throw std::invalid_argument("candidate points and source offsets must have equal size");
     }
-    LidarLocalizationResult result;
+    std::vector<LidarLocalizationResult> result;
     if (target_point_indices.empty()) return result;
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
@@ -308,9 +309,13 @@ LidarLocalizationResult LidarLocalizer::localize(
 
     std::vector<pcl::PointIndices> clusters;
     extraction.extract(clusters);
-    const pcl::PointIndices* selected = nullptr;
-    double selectedDistance = std::numeric_limits<double>::infinity();
-    std::size_t selectedFirstOffset = std::numeric_limits<std::size_t>::max();
+    struct RankedCluster
+    {
+        double distance;
+        std::size_t first_offset;
+        LidarLocalizationResult localization;
+    };
+    std::vector<RankedCluster> candidates;
     for (const auto& cluster : clusters)
     {
         std::vector<cv::Vec3d> clusterPoints;
@@ -341,27 +346,33 @@ LidarLocalizationResult LidarLocalizer::localize(
             continue;
         }
 
-        // 尺寸合格后，按簇质心到自车原点的三维欧氏距离选择，不再比较点数。
-        const double distance = std::hypot(std::hypot(bounds.origin[0], bounds.origin[1]), bounds.origin[2]);
-        if (!selected || distance < selectedDistance ||
-            (distance == selectedDistance && firstOffset < selectedFirstOffset))
-        {
-            selected = &cluster;
-            selectedDistance = distance;
-            selectedFirstOffset = firstOffset;
-            result.bounds_body = bounds;
-        }
-    }
-    if (!selected) return result;
+        LidarLocalizationResult candidate;
+        candidate.valid = true;
+        candidate.centroid_body = bounds.origin;
+        candidate.bounds_body = bounds;
+        candidate.cluster_point_indices.reserve(cluster.indices.size());
+        for (const int localIndex : cluster.indices)
+            candidate.cluster_point_indices.push_back(localToCandidate.at(localIndex));
+        std::sort(candidate.cluster_point_indices.begin(), candidate.cluster_point_indices.end());
 
-    result.cluster_point_indices.reserve(selected->indices.size());
-    for (const int localIndex : selected->indices)
-    {
-        result.cluster_point_indices.push_back(localToCandidate.at(localIndex));
+        // 保留全部合格簇；最近簇仅作为新轨迹或无世界状态轨迹的初始化候选。
+        const double distance = std::hypot(std::hypot(bounds.origin[0], bounds.origin[1]), bounds.origin[2]);
+        candidates.push_back(RankedCluster{distance, firstOffset, std::move(candidate)});
     }
-    std::sort(result.cluster_point_indices.begin(), result.cluster_point_indices.end());
-    result.centroid_body = result.bounds_body.origin;
-    result.valid = true;
+    std::stable_sort(candidates.begin(), candidates.end(), [](const RankedCluster& a, const RankedCluster& b) {
+        return a.distance < b.distance || (a.distance == b.distance && a.first_offset < b.first_offset);
+    });
+    result.reserve(candidates.size());
+    for (auto& candidate : candidates) result.push_back(std::move(candidate.localization));
     return result;
+}
+
+LidarLocalizationResult LidarLocalizer::localize(
+    const std::vector<cv::Vec3d>& candidate_points,
+    const std::vector<std::size_t>& source_offsets,
+    const std::vector<std::size_t>& target_point_indices) const
+{
+    auto candidates = localizeCandidates(candidate_points, source_offsets, target_point_indices);
+    return candidates.empty() ? LidarLocalizationResult{} : std::move(candidates.front());
 }
 }  // namespace ros_yolo

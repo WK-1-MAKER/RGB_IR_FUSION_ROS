@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace ros_yolo
 {
@@ -742,6 +743,7 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
     trackerInput.reserve(detectionsOnRgb.size());
     std::vector<OrientedBounds> bodyBounds(detectionsOnRgb.size());
     std::vector<bool> validBodyBounds(detectionsOnRgb.size(), false);
+    std::vector<std::vector<LidarLocalizationResult>> localizationCandidates(detectionsOnRgb.size());
     for (std::size_t i = 0; i < detectionsOnRgb.size(); ++i)
     {
         ByteTrack3DDetection detection;
@@ -753,19 +755,23 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
         {
             try
             {
-                const auto localized = lidarLocalizer_->localize(pointCloud.candidate_points,
-                                                                  pointCloud.source_offsets,
-                                                                  pointCloud.target_point_indices[i]);
-                if (localized.valid)
+                auto candidates = lidarLocalizer_->localizeCandidates(pointCloud.candidate_points,
+                                                                      pointCloud.source_offsets,
+                                                                      pointCloud.target_point_indices[i]);
+                for (auto& localized : candidates)
                 {
-                    // 跟踪使用通过尺寸筛选的目标簇在世界坐标系下的质心。
+                    // 按自车距离保留所有候选；每对轨迹和检测框在关联时独立选簇。
                     const cv::Vec3d world = worldFromBody.transform(localized.centroid_body);
                     if (std::isfinite(world[0]) && std::isfinite(world[1]))
                     {
-                        detection.position = cv::Point2d(world[0], world[1]);
+                        detection.candidate_positions.emplace_back(world[0], world[1]);
+                        localizationCandidates[i].push_back(std::move(localized));
                     }
-                    // 直接发布筛选时已计算的自车系包围框，避免重复计算。
-                    bodyBounds[i] = localized.bounds_body;
+                }
+                if (!localizationCandidates[i].empty())
+                {
+                    // 未返回轨迹的检测保持原有最近簇可视化，不赋予跟踪编号。
+                    bodyBounds[i] = localizationCandidates[i].front().bounds_body;
                     validBodyBounds[i] = true;
                 }
             }
@@ -782,6 +788,13 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
     for (const auto& track : tracked)
     {
         if (track.detection_index >= trackAnnotations.size()) continue;
+        const auto& candidates = localizationCandidates[track.detection_index];
+        if (track.selected_candidate_index < candidates.size())
+        {
+            // 可视化必须与最终匹配实际用于更新轨迹的候选簇一致。
+            bodyBounds[track.detection_index] = candidates[track.selected_candidate_index].bounds_body;
+            validBodyBounds[track.detection_index] = true;
+        }
         tracksByDetection[track.detection_index] = &track;
         auto& annotation = trackAnnotations[track.detection_index];
         annotation.track_id = track.track_id;
