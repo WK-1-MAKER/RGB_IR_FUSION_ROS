@@ -33,7 +33,7 @@ struct ByteTrack3DConfig
     double aspect_acceleration_std = 0.1;
     double initial_image_velocity_scale = 0.0625;
     double world_weight = 1.0;
-    double world_gate = 9.21034;
+    double world_gate = 3.0;  // Euclidean world-XY gate in metres.
     double size_measurement_std = 0.15;  // metres
     double size_process_std = 0.05;      // metres / sqrt(second)
 };

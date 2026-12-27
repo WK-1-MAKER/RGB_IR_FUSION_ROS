@@ -422,7 +422,8 @@ struct BYTETracker3D::Impl
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     explicit Impl(const ByteTrack3DConfig& c) : config(c), world_filter(c) {}
 
-    AssociationCosts costs(const Tracks& tracks, const Tracks& detections, bool fuse_score) const
+    AssociationCosts costs(const Tracks& tracks, const Tracks& detections, bool fuse_score,
+                           double assignmentThreshold) const
     {
         AssociationCosts result{Costs(tracks.size(), std::vector<double>(detections.size())),
             std::vector<std::vector<std::size_t>>(tracks.size(),
@@ -437,21 +438,20 @@ struct BYTETracker3D::Impl
                 double cost = 1.0 - overlap * (fuse_score ? detection.score : 1.0);
                 if (track.world_initialized && detection.has_world_observation)
                 {
-                    const Vec2 variance = track.xyVariance().array() + world_filter.measurement_variance;
-                    const auto squaredDistance = [&](const Vec2& observation) {
-                        return ((observation - track.worldXY()).array().square() / variance.array()).sum();
+                    const auto euclideanDistance = [&](const Vec2& observation) {
+                        return (observation - track.worldXY()).norm();
                     };
                     double distance = std::numeric_limits<double>::infinity();
                     if (detection.candidate_positions.empty())
                     {
-                        distance = squaredDistance(detection.world_observation);
+                        distance = euclideanDistance(detection.world_observation);
                     }
                     else
                     {
                         for (std::size_t k = 0; k < detection.candidate_positions.size(); ++k)
                         {
                             const auto& position = detection.candidate_positions[k];
-                            const double candidateDistance = squaredDistance(Vec2(position.x, position.y));
+                            const double candidateDistance = euclideanDistance(Vec2(position.x, position.y));
                             if (candidateDistance < distance)
                             {
                                 distance = candidateDistance;
@@ -469,7 +469,8 @@ struct BYTETracker3D::Impl
                     else
                     {
                         cost = (1.0 - config.world_weight) * cost +
-                               config.world_weight * (distance / config.world_gate);
+                               config.world_weight *
+                                   (distance / config.world_gate * assignmentThreshold);
                     }
                 }
                 result.values[i][j] = cost;
@@ -491,10 +492,7 @@ struct BYTETracker3D::Impl
                 if (1.0 - iou(a.currentBox(), b.association_box) >= 0.15) continue;
                 if (a.world_initialized && b.world_initialized)
                 {
-                    const Vec2 variance = (a.xyVariance() + b.xyVariance()).array() +
-                                          world_filter.measurement_variance;
-                    const Vec2 delta = a.worldXY() - b.worldXY();
-                    if ((delta.array().square() / variance.array()).sum() > config.world_gate) continue;
+                    if ((a.worldXY() - b.worldXY()).norm() > config.world_gate) continue;
                 }
                 if (a.frame_id - a.start_frame > b.frame_id - b.start_frame) drop_lost[j] = true;
                 else drop_tracked[i] = true;
@@ -621,7 +619,8 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     };
 
     // Stage 1: confirmed + lost against high-confidence detections.
-    const auto firstCosts = tracker.costs(pool, high, tracker.config.fuse_score);
+    const auto firstCosts = tracker.costs(pool, high, tracker.config.fuse_score,
+                                          tracker.config.match_threshold);
     const Assignment first = assign(firstCosts.values, high.size(),
                                     tracker.config.match_threshold);
     for (const auto& match : first.matches)
@@ -631,7 +630,7 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     Tracks remaining_active;
     for (const auto i : first.unmatched_tracks)
         if (pool[i]->state == State::Tracked) remaining_active.push_back(pool[i]);
-    const auto secondCosts = tracker.costs(remaining_active, low, false);
+    const auto secondCosts = tracker.costs(remaining_active, low, false, 0.5);
     const Assignment second = assign(secondCosts.values, low.size(), 0.5);
     for (const auto& match : second.matches)
         apply_match(remaining_active[match.first], low[match.second],
@@ -645,7 +644,7 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     // Stage 3: unconfirmed tracks get one chance to match leftover high detections.
     Tracks remaining_high;
     for (const auto i : first.unmatched_detections) remaining_high.push_back(high[i]);
-    const auto thirdCosts = tracker.costs(unconfirmed, remaining_high, tracker.config.fuse_score);
+    const auto thirdCosts = tracker.costs(unconfirmed, remaining_high, tracker.config.fuse_score, 0.7);
     const Assignment third = assign(thirdCosts.values,
                                     remaining_high.size(), 0.7);
     for (const auto& match : third.matches)
