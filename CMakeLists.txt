@@ -150,6 +150,7 @@ install(TARGETS lidar_localizer
 )
 
 install(FILES include/ros_yolo/byte_tracker_3d.h
+  include/ros_yolo/camera_geometry.h
   DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION}/ros_yolo
 )
 install(FILES

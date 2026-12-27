@@ -155,6 +155,8 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     pnh_.param<double>("plane_wall_min_area", planeFilterConfig_.wall_min_area, 3.0);
     validatePlaneFilterConfig(planeFilterConfig_);
     ByteTrack3DConfig trackerConfig;
+    pnh_.param<double>("size_measurement_std", trackerConfig.size_measurement_std, trackerConfig.size_measurement_std);
+    pnh_.param<double>("size_process_std", trackerConfig.size_process_std, trackerConfig.size_process_std);
     trackerConfig.track_buffer_seconds = trackBufferSeconds_;
     trackerConfig.world_measurement_timeout_seconds = worldMeasurementTimeoutSeconds_;
     trackerConfig.return_unconfirmed_tracks = true;
@@ -739,6 +741,8 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
     const BatchedPointCloudResult pointCloud =
         filterAndPublishPointClouds(detectionsOnRgb, lidarMsg, planeFilteredCloud, frustums);
 
+    const ByteTrack3DFrame trackingFrame{worldFromBody, CameraTransform(rRgbBody_, tRgbBody_),
+                                         kRgb_, rgbImage.size()};
     std::vector<ByteTrack3DDetection> trackerInput;
     trackerInput.reserve(detectionsOnRgb.size());
     std::vector<OrientedBounds> bodyBounds(detectionsOnRgb.size());
@@ -758,16 +762,10 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
                 auto candidates = lidarLocalizer_->localizeCandidates(pointCloud.candidate_points,
                                                                       pointCloud.source_offsets,
                                                                       pointCloud.target_point_indices[i]);
-                for (auto& localized : candidates)
-                {
-                    // 按自车距离保留所有候选；每对轨迹和检测框在关联时独立选簇。
-                    const cv::Vec3d world = worldFromBody.transform(localized.centroid_body);
-                    if (std::isfinite(world[0]) && std::isfinite(world[1]))
-                    {
-                        detection.candidate_positions.emplace_back(world[0], world[1]);
-                        localizationCandidates[i].push_back(std::move(localized));
-                    }
-                }
+                // Keep the original near-to-far order and the same indices for RViz.
+                for (const auto& localized : candidates)
+                    detection.candidate_boxes.push_back(trackingFrame.worldBox(localized.bounds_body));
+                localizationCandidates[i] = std::move(candidates);
                 if (!localizationCandidates[i].empty())
                 {
                     // 未返回轨迹的检测保持原有最近簇可视化，不赋予跟踪编号。
@@ -780,9 +778,9 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
                 ROS_WARN_STREAM_THROTTLE(2.0, "LiDAR localization failed for detection " << i << ": " << e.what());
             }
         }
-        trackerInput.push_back(detection);
+        trackerInput.push_back(std::move(detection));
     }
-    const auto tracked = tracker_->update(trackerInput, frameStamp.toSec());
+    const auto tracked = tracker_->update(trackerInput, frameStamp.toSec(), trackingFrame);
     std::vector<TrackAnnotation> trackAnnotations(detectionsOnRgb.size());
     std::vector<const ByteTrack3DResult*> tracksByDetection(detectionsOnRgb.size(), nullptr);
     for (const auto& track : tracked)

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <opencv2/core.hpp>
+#include "ros_yolo/camera_geometry.h"
 
 #include <array>
 #include <cstddef>
@@ -34,6 +34,27 @@ struct ByteTrack3DConfig
     double initial_image_velocity_scale = 0.0625;
     double world_weight = 1.0;
     double world_gate = 9.21034;
+    double size_measurement_std = 0.15;  // metres
+    double size_process_std = 0.05;      // metres / sqrt(second)
+};
+
+struct OrientedBounds;
+
+struct ByteTrack3DBox
+{
+    cv::Vec3d center{0, 0, 0};  // World XYZ, metres.
+    cv::Vec3d extent{0, 0, 0};  // Sensor-facing local X (radial), Y (transverse), Z.
+};
+
+struct ByteTrack3DFrame
+{
+    CameraTransform world_from_body;
+    CameraTransform rgb_from_body;
+    cv::Matx33d intrinsics = cv::Matx33d::eye();  // Undistorted RGB.
+    cv::Size image_size;  // Empty disables projection for legacy callers.
+
+    ByteTrack3DBox worldBox(const OrientedBounds& bounds) const;
+    cv::Rect2d project(const ByteTrack3DBox& box) const;
 };
 
 // Independent of the detector and ROS messages. box is (left, top, width, height)
@@ -51,6 +72,8 @@ struct ByteTrack3DDetection
     // over position. Each coordinate must be finite. New/unlocalized tracks use
     // the first candidate; localized tracks select independently for each pair.
     std::vector<cv::Point2d> candidate_positions;
+    // Full boxes take precedence over XY inputs, with the same nearest-first order.
+    std::vector<ByteTrack3DBox> candidate_boxes;
 };
 
 struct ByteTrack3DResult
@@ -65,9 +88,12 @@ struct ByteTrack3DResult
     // World-plane velocity in meters per second; NaN when world state is unavailable.
     cv::Point2d velocity{std::numeric_limits<double>::quiet_NaN(),
                          std::numeric_limits<double>::quiet_NaN()};
-    // Index into this frame's detection.candidate_positions. max() means no
+    // Index into this frame's candidate_boxes or candidate_positions. max() means no
     // candidate was consumed (missing observation or legacy position input).
     std::size_t selected_candidate_index = std::numeric_limits<std::size_t>::max();
+
+    bool has_world_box = false;
+    ByteTrack3DBox world_box;  // Posterior, or prediction if this frame has no box.
 
     // Python column order: x1,y1,x2,y2,track_id,score,class_id,detection_index,X,Y.
     std::array<double, 10> toArray() const;
@@ -86,13 +112,15 @@ public:
     std::vector<ByteTrack3DResult> update(const std::vector<ByteTrack3DDetection>& detections);
     // Call once per sensor timestamp, including update({}, timestamp) for empty
     // frames. Velocities are per second. Invalid input throws std::invalid_argument
-    // before advancing any state. Non-positive box extents are silently dropped.
+    // before advancing any state. Non-positive image box extents are silently dropped.
     // Currently matched tracks are returned in track-pool order. By default only
     // confirmed tracks are returned; return_unconfirmed_tracks also exposes new tracks.
     // detection_index is the original zero-based row in detections.
     // This stateful object is intended for use from a single thread.
     std::vector<ByteTrack3DResult> update(const std::vector<ByteTrack3DDetection>& detections,
                                           double timestamp_seconds);
+    std::vector<ByteTrack3DResult> update(const std::vector<ByteTrack3DDetection>& detections,
+                                          double timestamp_seconds, const ByteTrack3DFrame& frame);
     // Clear image/world trajectories and restart this instance's IDs at 1.
     void reset();
     int frameId() const;

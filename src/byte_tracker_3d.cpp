@@ -1,4 +1,5 @@
 #include "ros_yolo/byte_tracker_3d.h"
+#include "ros_yolo/lidar_localizer.h"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
@@ -13,6 +14,42 @@
 
 namespace ros_yolo
 {
+ByteTrack3DBox ByteTrack3DFrame::worldBox(const OrientedBounds& bounds) const
+{
+    return {world_from_body.rotation * bounds.center() + world_from_body.translation,
+            bounds.local_bounds.maximum - bounds.local_bounds.minimum};
+}
+
+cv::Rect2d ByteTrack3DFrame::project(const ByteTrack3DBox& box) const
+{
+    OrientedBounds body;
+    body.origin = world_from_body.rotation.t() * (box.center - world_from_body.translation);
+    if (!sensorFacingRotation(body.origin, body.rotation)) return {};
+    body.local_bounds.maximum = 0.5 * box.extent;
+    body.local_bounds.minimum = -body.local_bounds.maximum;
+
+    double left = image_size.width, top = image_size.height, right = 0, bottom = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        const cv::Vec3d camera = rgb_from_body.rotation * body.corner(i) + rgb_from_body.translation;
+        // Do not extrapolate stale pixels for boxes behind or crossing the camera plane.
+        if (!(camera[2] > 1e-6)) return {};
+        const cv::Vec3d pixel = intrinsics * camera;
+        const double u = pixel[0] / pixel[2], v = pixel[1] / pixel[2];
+        if (!std::isfinite(u) || !std::isfinite(v)) return {};
+        left = std::min(left, u);
+        right = std::max(right, u);
+        top = std::min(top, v);
+        bottom = std::max(bottom, v);
+    }
+    left = std::max(0.0, left);
+    top = std::max(0.0, top);
+    right = std::min<double>(image_size.width, right);
+    bottom = std::min<double>(image_size.height, bottom);
+    if (right <= left || bottom <= top) return {};
+    return {left, top, right - left, bottom - top};
+}
+
 namespace
 {
 using Vec2 = Eigen::Vector2d;
@@ -25,36 +62,48 @@ constexpr std::size_t noCandidate = std::numeric_limits<std::size_t>::max();
 
 enum class State { New, Tracked, Lost, Removed };
 
+// The nine-state covariance is block diagonal: three independent (position,
+// velocity) blocks and three constant-size scalars with identical noise.
 struct WorldFilter
 {
     explicit WorldFilter(const ByteTrack3DConfig& c)
+        : measurement_variance(c.measurement_std * c.measurement_std),
+          velocity_variance(c.initial_velocity_std * c.initial_velocity_std),
+          size_variance(c.size_measurement_std * c.size_measurement_std),
+          size_process_variance(c.size_process_std * c.size_process_std) {}
+
+    double measurement_variance, velocity_variance, size_variance, size_process_variance;
+};
+
+struct MotionAxis
+{
+    Vec2 mean = Vec2::Zero();
+    Mat2 covariance = Mat2::Zero();
+
+    void predict(double dt, double accelerationStd)
     {
-        measurement_noise = c.measurement_std * c.measurement_std * Mat2::Identity();
-        initial_covariance.setZero();
-        initial_covariance.diagonal() << c.measurement_std * c.measurement_std,
-            c.measurement_std * c.measurement_std, c.initial_velocity_std * c.initial_velocity_std,
-            c.initial_velocity_std * c.initial_velocity_std;
+        Mat2 motion = Mat2::Identity();
+        motion(0, 1) = dt;
+        const Vec2 noise = accelerationStd * Vec2(0.5 * dt * dt, dt);
+        mean(0) += mean(1) * dt;
+        covariance = (motion * covariance * motion.transpose() + noise * noise.transpose()).eval();
     }
 
-    Mat4 motionFor(double dt) const
+    void observe(double value, const WorldFilter& filter, bool initialized)
     {
-        Mat4 result = Mat4::Identity();
-        result(0, 2) = result(1, 3) = dt;
-        return result;
+        if (!initialized)
+        {
+            mean << value, 0.0;
+            covariance = Vec2(filter.measurement_variance, filter.velocity_variance).asDiagonal();
+            return;
+        }
+        const Vec2 gain = covariance.col(0) / (covariance(0, 0) + filter.measurement_variance);
+        mean += gain * (value - mean(0));
+        Mat2 residual = Mat2::Identity();
+        residual.col(0) -= gain;
+        covariance = (residual * covariance * residual.transpose() +
+                      filter.measurement_variance * gain * gain.transpose()).eval();
     }
-
-    Mat4 processNoiseFor(double dt, double accelerationStd) const
-    {
-        const Eigen::Matrix<double, 4, 2> acceleration =
-            (Eigen::Matrix<double, 4, 2>() << 0.5 * dt * dt, 0.0,
-                                               0.0, 0.5 * dt * dt,
-                                               dt, 0.0,
-                                               0.0, dt).finished();
-        return accelerationStd * accelerationStd * (acceleration * acceleration.transpose());
-    }
-
-    Mat2 measurement_noise;
-    Mat4 initial_covariance;
 };
 
 struct Track
@@ -63,10 +112,15 @@ struct Track
 
     Track(const ByteTrack3DDetection& detection, std::size_t index)
         : box(detection.box), score(detection.score), class_id(detection.class_id), detection_index(index),
-          candidate_positions(detection.candidate_positions)
+          candidate_boxes(detection.candidate_boxes)
     {
         has_world_observation = std::isfinite(detection.position.x) && std::isfinite(detection.position.y);
         if (has_world_observation) world_observation << detection.position.x, detection.position.y;
+        if (candidate_boxes.empty())
+            candidate_positions = detection.candidate_positions;
+        else
+            for (const auto& candidate : candidate_boxes)
+                candidate_positions.emplace_back(candidate.center[0], candidate.center[1]);
         if (!candidate_positions.empty()) selectCandidate(0);
     }
 
@@ -91,30 +145,39 @@ struct Track
         return {box.x + box.width * 0.5, box.y + box.height * 0.5, box.width / box.height, box.height};
     }
 
-    void updateWorld(const Track& detection, const WorldFilter& filter, int frame, double now)
+    Vec2 worldXY() const { return {x.mean(0), y.mean(0)}; }
+
+    Vec2 xyVariance() const { return {x.covariance(0, 0), y.covariance(0, 0)}; }
+
+    ByteTrack3DBox worldBox() const
+    {
+        return {{x.mean(0), y.mean(0), z.mean(0)}, extent};
+    }
+
+    void updateWorld(const Track& detection, const WorldFilter& filter, double now)
     {
         if (!detection.has_world_observation) return;
-        if (!world_initialized)
+        x.observe(detection.world_observation(0), filter, world_initialized);
+        y.observe(detection.world_observation(1), filter, world_initialized);
+        world_initialized = true;
+        world_time = now;
+        if (detection.candidate_boxes.empty()) return;
+
+        const auto& observation = detection.candidate_boxes.at(detection.selected_candidate_index);
+        z.observe(observation.center[2], filter, box_initialized);
+        if (!box_initialized)
         {
-            world_mean << detection.world_observation, 0.0, 0.0;
-            world_covariance = filter.initial_covariance;
-            world_initialized = true;
+            extent = observation.extent;
+            extent_variance = filter.size_variance;
         }
         else
         {
-            const Mat2 innovation = world_covariance.topLeftCorner<2, 2>() + filter.measurement_noise;
-            const Eigen::Matrix<double, 4, 2> gain =
-                innovation.ldlt().solve(world_covariance.leftCols<2>().transpose()).transpose();
-            world_mean += gain * (detection.world_observation - world_mean.head<2>());
-            Mat4 residual = Mat4::Identity();
-            residual.leftCols<2>() -= gain;
-            // Joseph form maintains a symmetric positive covariance during repeated corrections.
-            world_covariance = residual * world_covariance * residual.transpose() +
-                               gain * filter.measurement_noise * gain.transpose();
-            world_covariance = ((world_covariance + world_covariance.transpose()) * 0.5).eval();
+            const double gain = extent_variance / (extent_variance + filter.size_variance);
+            extent += gain * (observation.extent - extent);
+            extent_variance *= 1.0 - gain;
         }
-        world_frame = frame;
-        world_time = now;
+        box_initialized = true;
+        box_time = now;
     }
 
     void activate(int new_id, int frame, double now, const ByteTrack3DConfig& config,
@@ -134,7 +197,7 @@ struct Track
         activated = frame == 1;
         frame_id = start_frame = frame;
         last_update_time = now;
-        updateWorld(*this, filter, frame, now);
+        updateWorld(*this, filter, now);
     }
 
     void predictImage(double dt, const ByteTrack3DConfig& config)
@@ -158,19 +221,18 @@ struct Track
         covariance += processNoise;
     }
 
-    void predictWorld(const WorldFilter& filter, double now, double timeout, double dt, double accelerationStd)
+    void predictWorld(const WorldFilter& filter, double dt, double accelerationStd,
+                      const ByteTrack3DFrame& frame)
     {
+        // Keep the image filter warm for XY-only tracks and geometry expiry.
+        association_box = currentBox();
         if (!world_initialized) return;
-        if (now - world_time > timeout)
-        {
-            world_initialized = false;
-            world_frame = -1;
-            return;
-        }
-        const Mat4 motion = filter.motionFor(dt);
-        world_mean = (motion * world_mean).eval();
-        world_covariance = (motion * world_covariance * motion.transpose() +
-                            filter.processNoiseFor(dt, accelerationStd)).eval();
+        x.predict(dt, accelerationStd);
+        y.predict(dt, accelerationStd);
+        if (!box_initialized) return;
+        z.predict(dt, accelerationStd);
+        extent_variance += filter.size_process_variance * dt;
+        if (!frame.image_size.empty()) association_box = frame.project(worldBox());
     }
 
     void update(const Track& detection, int frame, double now, const WorldFilter& filter)
@@ -193,7 +255,7 @@ struct Track
         class_id = detection.class_id;
         detection_index = detection.detection_index;
         selected_candidate_index = detection.selected_candidate_index;
-        updateWorld(detection, filter, frame, now);
+        updateWorld(detection, filter, now);
     }
 
     cv::Rect2d box;
@@ -203,7 +265,7 @@ struct Track
     int id = 0;
     int frame_id = 0;
     int start_frame = 0;
-    int world_frame = -1;
+    double box_time = -std::numeric_limits<double>::infinity();
     double world_time = -std::numeric_limits<double>::infinity();
     double last_update_time = -std::numeric_limits<double>::infinity();
     int tracklet_len = 0;
@@ -215,8 +277,12 @@ struct Track
     bool has_world_observation = false;
     Vec2 world_observation = Vec2::Zero();
     bool world_initialized = false;
-    Vec4 world_mean = Vec4::Zero();
-    Mat4 world_covariance = Mat4::Zero();
+    MotionAxis x, y, z;
+    bool box_initialized = false;
+    cv::Vec3d extent{0, 0, 0};
+    double extent_variance = 0.0;
+    cv::Rect2d association_box;
+    std::vector<ByteTrack3DBox> candidate_boxes;
     std::vector<cv::Point2d> candidate_positions;
     std::size_t selected_candidate_index = noCandidate;
 };
@@ -336,6 +402,7 @@ void validateConfig(const ByteTrack3DConfig& config)
     const auto probability = [](double v) { return std::isfinite(v) && v >= 0.0 && v <= 1.0; };
     if (!positive(config.measurement_std) || !positive(config.acceleration_std) ||
         !positive(config.initial_velocity_std) || !positive(config.world_gate) ||
+        !positive(config.size_measurement_std) || !positive(config.size_process_std) ||
         !positive(config.image_acceleration_std) || !positive(config.aspect_acceleration_std) ||
         !positive(config.initial_image_velocity_scale) ||
         !probability(config.world_weight) || !probability(config.track_high_threshold) ||
@@ -366,15 +433,13 @@ struct BYTETracker3D::Impl
                 const auto& track = *tracks[i];
                 const auto& detection = *detections[j];
                 std::size_t selected = detection.selected_candidate_index;
-                const double overlap = iou(track.currentBox(), detection.currentBox());
+                const double overlap = iou(track.association_box, detection.currentBox());
                 double cost = 1.0 - overlap * (fuse_score ? detection.score : 1.0);
                 if (track.world_initialized && detection.has_world_observation)
                 {
-                    const Mat2 covariance = track.world_covariance.topLeftCorner<2, 2>() + world_filter.measurement_noise;
-                    const auto decomposition = covariance.ldlt();
+                    const Vec2 variance = track.xyVariance().array() + world_filter.measurement_variance;
                     const auto squaredDistance = [&](const Vec2& observation) {
-                        const Vec2 delta = observation - track.world_mean.head<2>();
-                        return delta.dot(decomposition.solve(delta));
+                        return ((observation - track.worldXY()).array().square() / variance.array()).sum();
                     };
                     double distance = std::numeric_limits<double>::infinity();
                     if (detection.candidate_positions.empty())
@@ -421,13 +486,15 @@ struct BYTETracker3D::Impl
             {
                 const Track& a = *tracked[i];
                 const Track& b = *lost[j];
-                if (1.0 - iou(a.currentBox(), b.currentBox()) >= 0.15) continue;
+                // Lost tracks have no current detection. Compare against the same
+                // ego-compensated prediction used for association.
+                if (1.0 - iou(a.currentBox(), b.association_box) >= 0.15) continue;
                 if (a.world_initialized && b.world_initialized)
                 {
-                    const Vec2 delta = a.world_mean.head<2>() - b.world_mean.head<2>();
-                    const Mat2 covariance = a.world_covariance.topLeftCorner<2, 2>() +
-                                           b.world_covariance.topLeftCorner<2, 2>() + world_filter.measurement_noise;
-                    if (delta.dot(covariance.ldlt().solve(delta)) > config.world_gate) continue;
+                    const Vec2 variance = (a.xyVariance() + b.xyVariance()).array() +
+                                          world_filter.measurement_variance;
+                    const Vec2 delta = a.worldXY() - b.worldXY();
+                    if ((delta.array().square() / variance.array()).sum() > config.world_gate) continue;
                 }
                 if (a.frame_id - a.start_frame > b.frame_id - b.start_frame) drop_lost[j] = true;
                 else drop_tracked[i] = true;
@@ -471,6 +538,12 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(const std::vector<ByteTrack
 std::vector<ByteTrack3DResult> BYTETracker3D::update(
     const std::vector<ByteTrack3DDetection>& input, double timestamp_seconds)
 {
+    return update(input, timestamp_seconds, ByteTrack3DFrame{});
+}
+
+std::vector<ByteTrack3DResult> BYTETracker3D::update(
+    const std::vector<ByteTrack3DDetection>& input, double timestamp_seconds, const ByteTrack3DFrame& frame)
+{
     if (!std::isfinite(timestamp_seconds) || timestamp_seconds <= 0.0)
         throw std::invalid_argument("BYTETracker3D timestamp must be finite and positive");
     // Validate the complete frame before changing frame IDs, trajectories, or removal diagnostics.
@@ -479,6 +552,11 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
         if (!std::isfinite(d.box.x) || !std::isfinite(d.box.y) || !std::isfinite(d.box.width) ||
             !std::isfinite(d.box.height) || !std::isfinite(d.score) || d.score < 0.0 || d.score > 1.0 || d.class_id < 0)
             throw std::invalid_argument("invalid BYTETracker3D detection");
+        for (const auto& candidate : d.candidate_boxes)
+            for (int axis = 0; axis < 3; ++axis)
+                if (!std::isfinite(candidate.center[axis]) || !std::isfinite(candidate.extent[axis]) ||
+                    candidate.extent[axis] < 0.0)
+                    throw std::invalid_argument("invalid BYTETracker3D candidate box");
         for (const auto& position : d.candidate_positions)
             if (!std::isfinite(position.x) || !std::isfinite(position.y))
                 throw std::invalid_argument("BYTETracker3D candidate positions must be finite");
@@ -506,10 +584,9 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
                 return true;
             }
             if (track->world_initialized && timestamp_seconds - track->world_time > worldLifetime)
-            {
                 track->world_initialized = false;
-                track->world_frame = -1;
-            }
+            if (track->box_initialized && timestamp_seconds - track->box_time > worldLifetime)
+                track->box_initialized = false;
             return false;
         }), tracks.end());
     };
@@ -532,8 +609,7 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     Tracks pool = join(confirmed, tracker.lost);
     for (const auto& track : pool) track->predictImage(dt, tracker.config);
     for (const auto& track : join(pool, unconfirmed))
-        track->predictWorld(tracker.world_filter, timestamp_seconds, worldLifetime, dt,
-                            tracker.config.acceleration_std);
+        track->predictWorld(tracker.world_filter, dt, tracker.config.acceleration_std, frame);
 
     Tracks activated, refound, newly_lost;
     const auto apply_match = [&](const TrackPtr& track, const TrackPtr& detection, std::size_t candidateIndex) {
@@ -613,8 +689,10 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
         result.selected_candidate_index = track->selected_candidate_index;
         if (track->world_initialized)
         {
-            result.position = {track->world_mean(0), track->world_mean(1)};
-            result.velocity = {track->world_mean(2), track->world_mean(3)};
+            result.position = {track->x.mean(0), track->y.mean(0)};
+            result.velocity = {track->x.mean(1), track->y.mean(1)};
+            result.has_world_box = track->box_initialized;
+            if (result.has_world_box) result.world_box = track->worldBox();
         }
         output.push_back(result);
     }

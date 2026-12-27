@@ -205,19 +205,6 @@ AxisAlignedBounds axisAlignedBounds(const std::vector<cv::Vec3d>& points)
     return bounds;
 }
 
-cv::Vec3d OrientedBounds::corner(std::size_t index) const
-{
-    const cv::Vec3d local((index & 1) ? local_bounds.maximum[0] : local_bounds.minimum[0],
-                          (index & 2) ? local_bounds.maximum[1] : local_bounds.minimum[1],
-                          (index & 4) ? local_bounds.maximum[2] : local_bounds.minimum[2]);
-    return origin + rotation * local;
-}
-
-cv::Vec3d OrientedBounds::center() const
-{
-    return origin + rotation * ((local_bounds.minimum + local_bounds.maximum) * 0.5);
-}
-
 OrientedBounds sensorFacingBounds(const std::vector<cv::Vec3d>& points)
 {
     if (points.empty()) throw std::invalid_argument("cannot compute bounds of an empty point set");
@@ -232,16 +219,8 @@ OrientedBounds sensorFacingBounds(const std::vector<cv::Vec3d>& points)
         }
         bounds.origin += point * (1.0 / static_cast<double>(points.size()));
     }
-    const double horizontalDistance = std::hypot(bounds.origin[0], bounds.origin[1]);
-    if (horizontalDistance == 0.0)
+    if (!sensorFacingRotation(bounds.origin, bounds.rotation))
         throw std::domain_error("cluster centroid has no horizontal direction toward the body origin");
-
-    const double x = -bounds.origin[0] / horizontalDistance;
-    const double y = -bounds.origin[1] / horizontalDistance;
-    // Columns are local X, Y = Z cross X, and Z expressed in body coordinates.
-    bounds.rotation = cv::Matx33d(x, -y, 0.0,
-                                  y,  x, 0.0,
-                                0.0, 0.0, 1.0);
     std::vector<cv::Vec3d> localPoints;
     localPoints.reserve(points.size());
     for (const auto& point : points)

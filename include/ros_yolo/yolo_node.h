@@ -40,16 +40,7 @@ public:
     ~YoloNode();
 
 private:
-    struct BodyPose
-    {
-        cv::Matx33d rotation = cv::Matx33d::eye();
-        cv::Vec3d translation{0.0, 0.0, 0.0};
-
-        cv::Vec3d transform(const cv::Vec3d& point) const
-        {
-            return rotation * point + translation;
-        }
-    };
+    using BodyPose = CameraTransform;
 
     struct FeatureMatchResult
     {

@@ -2,6 +2,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <vector>
 
@@ -59,6 +60,30 @@ struct OrientedBounds
     cv::Vec3d corner(std::size_t index) const;
     cv::Vec3d center() const;
 };
+
+inline cv::Vec3d OrientedBounds::corner(std::size_t index) const
+{
+    const cv::Vec3d local((index & 1) ? local_bounds.maximum[0] : local_bounds.minimum[0],
+                          (index & 2) ? local_bounds.maximum[1] : local_bounds.minimum[1],
+                          (index & 4) ? local_bounds.maximum[2] : local_bounds.minimum[2]);
+    return origin + rotation * local;
+}
+
+inline cv::Vec3d OrientedBounds::center() const
+{
+    return origin + rotation * ((local_bounds.minimum + local_bounds.maximum) * 0.5);
+}
+
+// Shared by observed clusters (centroid) and predicted boxes (filtered center).
+inline bool sensorFacingRotation(const cv::Vec3d& origin, cv::Matx33d& rotation)
+{
+    const double distance = std::hypot(origin[0], origin[1]);
+    if (!(distance > 0.0)) return false;
+    const double x = -origin[0] / distance;
+    const double y = -origin[1] / distance;
+    rotation = cv::Matx33d(x, -y, 0.0, y, x, 0.0, 0.0, 0.0, 1.0);
+    return true;
+}
 
 // Local +X points horizontally from the cluster centroid toward the body origin.
 // Local +Z is body +Z, and +Y = +Z cross +X. Zero horizontal direction throws
