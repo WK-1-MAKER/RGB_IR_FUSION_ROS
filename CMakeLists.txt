@@ -84,6 +84,9 @@ add_library(byte_tracker_3d src/byte_tracker_3d.cpp)
 target_include_directories(byte_tracker_3d PRIVATE ${EIGEN3_INCLUDE_DIRS})
 target_link_libraries(byte_tracker_3d ${OpenCV_LIBS})
 
+add_library(tracker_recorder src/tracker_recorder.cpp)
+target_link_libraries(tracker_recorder ${OpenCV_LIBS})
+
 add_library(lidar_localizer src/lidar_localizer.cpp)
 target_link_libraries(lidar_localizer ${PCL_LIBRARIES} ${OpenCV_LIBS})
 
@@ -95,6 +98,10 @@ if(CATKIN_ENABLE_TESTING)
   catkin_add_gtest(test_lidar_candidates tests/test_lidar_candidates.cpp)
   if(TARGET test_lidar_candidates)
     target_link_libraries(test_lidar_candidates lidar_localizer byte_tracker_3d ${GTEST_MAIN_LIBRARIES})
+  endif()
+  catkin_add_gtest(test_tracker_recorder tests/test_tracker_recorder.cpp)
+  if(TARGET test_tracker_recorder)
+    target_link_libraries(test_tracker_recorder tracker_recorder byte_tracker_3d ${GTEST_MAIN_LIBRARIES})
   endif()
 endif()
 
@@ -116,6 +123,7 @@ add_executable(ros_yolo_node
 target_link_libraries(ros_yolo_node
   ${catkin_LIBRARIES}
   byte_tracker_3d
+  tracker_recorder
   lidar_localizer
   Threads::Threads
   ${OpenCV_LIBS}
@@ -140,6 +148,11 @@ install(TARGETS ros_yolo_node
 )
 
 install(TARGETS byte_tracker_3d
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+)
+
+install(TARGETS tracker_recorder
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
 )

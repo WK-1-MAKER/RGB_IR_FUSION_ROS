@@ -423,7 +423,7 @@ struct BYTETracker3D::Impl
     explicit Impl(const ByteTrack3DConfig& c) : config(c), world_filter(c) {}
 
     AssociationCosts costs(const Tracks& tracks, const Tracks& detections, bool fuse_score,
-                           double assignmentThreshold) const
+                           double assignmentThreshold, int stage)
     {
         AssociationCosts result{Costs(tracks.size(), std::vector<double>(detections.size())),
             std::vector<std::vector<std::size_t>>(tracks.size(),
@@ -436,12 +436,14 @@ struct BYTETracker3D::Impl
                 std::size_t selected = detection.selected_candidate_index;
                 const double overlap = iou(track.association_box, detection.currentBox());
                 double cost = 1.0 - overlap * (fuse_score ? detection.score : 1.0);
+                double distance = std::numeric_limits<double>::quiet_NaN();
+                bool gateRejected = false;
                 if (track.world_initialized && detection.has_world_observation)
                 {
                     const auto euclideanDistance = [&](const Vec2& observation) {
                         return (observation - track.worldXY()).norm();
                     };
-                    double distance = std::numeric_limits<double>::infinity();
+                    distance = std::numeric_limits<double>::infinity();
                     if (detection.candidate_positions.empty())
                     {
                         distance = euclideanDistance(detection.world_observation);
@@ -464,7 +466,7 @@ struct BYTETracker3D::Impl
                     if (!std::isfinite(distance) || distance > config.world_gate)
                     {
                         cost = std::numeric_limits<double>::infinity();
-                        selected = noCandidate;
+                        gateRejected = true;
                     }
                     else
                     {
@@ -475,6 +477,10 @@ struct BYTETracker3D::Impl
                 }
                 result.values[i][j] = cost;
                 result.candidate_indices[i][j] = selected;
+                if (config.record_diagnostics)
+                    diagnostics.pairs.push_back({stage, track.id, detection.detection_index, selected,
+                        track.world_initialized && detection.has_world_observation, distance,
+                        overlap, cost, assignmentThreshold, gateRejected, false});
             }
         return result;
     }
@@ -505,6 +511,7 @@ struct BYTETracker3D::Impl
     }
 
     ByteTrack3DConfig config;
+    ByteTrack3DDiagnostics diagnostics;
     WorldFilter world_filter;
     int frame_id = 0;
     int next_id = 1;
@@ -567,6 +574,20 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     ++tracker.frame_id;
     tracker.last_timestamp = timestamp_seconds;
     tracker.removed_this_frame.clear();
+    tracker.diagnostics = {};
+    if (tracker.config.record_diagnostics)
+    {
+        tracker.diagnostics.frame_id = tracker.frame_id;
+        tracker.diagnostics.timestamp_seconds = timestamp_seconds;
+        tracker.diagnostics.world_weight = tracker.config.world_weight;
+        tracker.diagnostics.world_gate = tracker.config.world_gate;
+        for (std::size_t i = 0; i < input.size(); ++i)
+        {
+            ByteTrack3DDecision decision;
+            decision.detection_index = i;
+            tracker.diagnostics.decisions.push_back(decision);
+        }
+    }
     const double trackLifetime = tracker.config.track_buffer_seconds >= 0.0
         ? tracker.config.track_buffer_seconds : static_cast<double>(tracker.config.track_buffer);
     const double worldLifetime = tracker.config.world_measurement_timeout_seconds >= 0.0
@@ -608,10 +629,38 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     for (const auto& track : pool) track->predictImage(dt, tracker.config);
     for (const auto& track : join(pool, unconfirmed))
         track->predictWorld(tracker.world_filter, dt, tracker.config.acceleration_std, frame);
+    if (tracker.config.record_diagnostics)
+        for (const auto& track : join(pool, unconfirmed))
+        {
+            ByteTrack3DPrediction prediction;
+            prediction.track_id = track->id;
+            prediction.state = track->state == State::Lost ? "lost" :
+                               (track->activated ? "tracked" : "unconfirmed");
+            prediction.image_box = track->association_box;
+            prediction.image_box_from_world = track->world_initialized && track->box_initialized &&
+                                               !frame.image_size.empty();
+            prediction.has_world_xy = track->world_initialized;
+            prediction.has_world_box = track->world_initialized && track->box_initialized;
+            prediction.world_box = track->worldBox();
+            prediction.velocity = {track->x.mean(1), track->y.mean(1), track->z.mean(1)};
+            tracker.diagnostics.predictions.push_back(prediction);
+        }
 
     Tracks activated, refound, newly_lost;
-    const auto apply_match = [&](const TrackPtr& track, const TrackPtr& detection, std::size_t candidateIndex) {
+    const auto apply_match = [&](const TrackPtr& track, const TrackPtr& detection,
+                                 std::size_t candidateIndex, int stage) {
         const bool was_tracked = track->state == State::Tracked;
+        if (tracker.config.record_diagnostics)
+        {
+            auto& decision = tracker.diagnostics.decisions.at(detection->detection_index);
+            decision.track_id = track->id;
+            decision.stage = stage;
+            decision.action = was_tracked ? "matched" : "reactivated";
+            decision.candidate_index = candidateIndex;
+            for (auto& pair : tracker.diagnostics.pairs)
+                if (pair.stage == stage && pair.track_id == track->id &&
+                    pair.detection_index == detection->detection_index) pair.matched = true;
+        }
         // Only the winning pair commits its selected observation.
         detection->selectCandidate(candidateIndex);
         track->update(*detection, tracker.frame_id, timestamp_seconds, tracker.world_filter);
@@ -620,21 +669,21 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
 
     // Stage 1: confirmed + lost against high-confidence detections.
     const auto firstCosts = tracker.costs(pool, high, tracker.config.fuse_score,
-                                          tracker.config.match_threshold);
+                                          tracker.config.match_threshold, 1);
     const Assignment first = assign(firstCosts.values, high.size(),
                                     tracker.config.match_threshold);
     for (const auto& match : first.matches)
-        apply_match(pool[match.first], high[match.second], firstCosts.candidate_indices[match.first][match.second]);
+        apply_match(pool[match.first], high[match.second], firstCosts.candidate_indices[match.first][match.second], 1);
 
     // Stage 2: only still-active unmatched tracks can consume low-confidence detections.
     Tracks remaining_active;
     for (const auto i : first.unmatched_tracks)
         if (pool[i]->state == State::Tracked) remaining_active.push_back(pool[i]);
-    const auto secondCosts = tracker.costs(remaining_active, low, false, 0.5);
+    const auto secondCosts = tracker.costs(remaining_active, low, false, 0.5, 2);
     const Assignment second = assign(secondCosts.values, low.size(), 0.5);
     for (const auto& match : second.matches)
         apply_match(remaining_active[match.first], low[match.second],
-                    secondCosts.candidate_indices[match.first][match.second]);
+                    secondCosts.candidate_indices[match.first][match.second], 2);
     for (const auto i : second.unmatched_tracks)
     {
         remaining_active[i]->state = State::Lost;
@@ -644,12 +693,12 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
     // Stage 3: unconfirmed tracks get one chance to match leftover high detections.
     Tracks remaining_high;
     for (const auto i : first.unmatched_detections) remaining_high.push_back(high[i]);
-    const auto thirdCosts = tracker.costs(unconfirmed, remaining_high, tracker.config.fuse_score, 0.7);
+    const auto thirdCosts = tracker.costs(unconfirmed, remaining_high, tracker.config.fuse_score, 0.7, 3);
     const Assignment third = assign(thirdCosts.values,
                                     remaining_high.size(), 0.7);
     for (const auto& match : third.matches)
         apply_match(unconfirmed[match.first], remaining_high[match.second],
-                    thirdCosts.candidate_indices[match.first][match.second]);
+                    thirdCosts.candidate_indices[match.first][match.second], 3);
     for (const auto i : third.unmatched_tracks)
     {
         unconfirmed[i]->state = State::Removed;
@@ -661,6 +710,13 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
         if (track->score < tracker.config.new_track_threshold) continue;
         track->activate(tracker.next_id++, tracker.frame_id, timestamp_seconds,
                         tracker.config, tracker.world_filter);
+        if (tracker.config.record_diagnostics)
+        {
+            auto& decision = tracker.diagnostics.decisions.at(track->detection_index);
+            decision.track_id = track->id;
+            decision.action = "created";
+            decision.candidate_index = track->selected_candidate_index;
+        }
         activated.push_back(track);
     }
 
@@ -695,6 +751,21 @@ std::vector<ByteTrack3DResult> BYTETracker3D::update(
         }
         output.push_back(result);
     }
+    if (tracker.config.record_diagnostics)
+    {
+        for (const auto& result : output)
+            tracker.diagnostics.decisions.at(result.detection_index).returned = true;
+        // Include expiry, failed confirmation and duplicate suppression.
+        const auto retained = join(tracker.tracked, tracker.lost);
+        for (const auto& prediction : tracker.diagnostics.predictions)
+            if (std::none_of(retained.begin(), retained.end(), [&](const TrackPtr& track) {
+                return track->id == prediction.track_id;
+            })) tracker.diagnostics.removed_ids.push_back(prediction.track_id);
+        for (const auto& track : newly_removed)
+            if (std::find(tracker.diagnostics.removed_ids.begin(), tracker.diagnostics.removed_ids.end(),
+                          track->id) == tracker.diagnostics.removed_ids.end())
+                tracker.diagnostics.removed_ids.push_back(track->id);
+    }
     return output;
 }
 
@@ -704,6 +775,7 @@ void BYTETracker3D::reset()
     impl_->lost.clear();
     impl_->removed.clear();
     impl_->removed_this_frame.clear();
+    impl_->diagnostics = {};
     impl_->frame_id = 0;
     impl_->next_id = 1;
     impl_->last_timestamp = -std::numeric_limits<double>::infinity();
@@ -711,5 +783,6 @@ void BYTETracker3D::reset()
 
 int BYTETracker3D::frameId() const { return impl_->frame_id; }
 std::vector<int> BYTETracker3D::removedTrackIds() const { return impl_->removed_this_frame; }
+const ByteTrack3DDiagnostics& BYTETracker3D::diagnostics() const { return impl_->diagnostics; }
 
 }  // namespace ros_yolo

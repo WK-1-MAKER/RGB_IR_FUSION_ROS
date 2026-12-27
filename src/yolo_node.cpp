@@ -155,6 +155,15 @@ YoloNode::YoloNode(ros::NodeHandle& nh, ros::NodeHandle& pnh)
     pnh_.param<double>("plane_wall_min_area", planeFilterConfig_.wall_min_area, 3.0);
     validatePlaneFilterConfig(planeFilterConfig_);
     ByteTrack3DConfig trackerConfig;
+    pnh_.param<bool>("save_tracker", trackerConfig.record_diagnostics, false);
+    if (trackerConfig.record_diagnostics)
+    {
+        std::string savePath;
+        pnh_.param<std::string>("sace_tracker_path", savePath, "");
+        trackerRecorder_ = std::make_unique<TrackerRecorder>(savePath);
+        ROS_INFO_STREAM("Tracker records will be saved in " << trackerRecorder_->sessionPath());
+    }
+    pnh_.param<double>("world_weight", trackerConfig.world_weight, trackerConfig.world_weight);
     pnh_.param<double>("size_measurement_std", trackerConfig.size_measurement_std, trackerConfig.size_measurement_std);
     pnh_.param<double>("size_process_std", trackerConfig.size_process_std, trackerConfig.size_process_std);
     trackerConfig.track_buffer_seconds = trackBufferSeconds_;
@@ -937,6 +946,22 @@ void YoloNode::processImagePair(const sensor_msgs::ImageConstPtr& rgbMsg,
         cv::waitKey(1);
     }
     publishCvImage(rgbImage, rgbMsg->header.stamp);
+    if (trackerRecorder_)
+    {
+        try
+        {
+            // Save exactly the annotated pixels just published, with both timestamps.
+            std::ostringstream anchorStampText, rgbStampText;
+            anchorStampText << frameStamp;
+            rgbStampText << rgbMsg->header.stamp;
+            trackerRecorder_->save(rgbImage, anchorStampText.str(), rgbStampText.str(),
+                                   tracker_->diagnostics(), trackerInput, tracked, trackingFrame);
+        }
+        catch (const std::exception& e)
+        {
+            ROS_ERROR_STREAM("Failed to save tracker frame " << frameStamp << ": " << e.what());
+        }
+    }
 
 }
 

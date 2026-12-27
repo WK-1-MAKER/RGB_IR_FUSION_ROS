@@ -23,6 +23,7 @@
 
 #include "ros_yolo/detector.h"
 #include "ros_yolo/byte_tracker_3d.h"
+#include "ros_yolo/tracker_recorder.h"
 #include "ros_yolo/frustum_filter.h"
 #include "ros_yolo/lidar_localizer.h"
 #include "ros_yolo/yolo_utils.h"
@@ -147,6 +148,7 @@ private:
     std::unique_ptr<Configs> configs_;
     std::unique_ptr<StereoLocalizer> stereoLocalizer_;
     std::unique_ptr<BYTETracker3D> tracker_;
+    std::unique_ptr<TrackerRecorder> trackerRecorder_;
     std::unique_ptr<LidarLocalizer> lidarLocalizer_;
     PlaneFilterConfig planeFilterConfig_;
     double clusterTolerance_{};

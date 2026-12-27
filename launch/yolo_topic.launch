@@ -47,11 +47,16 @@
     <param name="plane_wall_min_height" value="1.0"/> <!-- 墙面最小竖向跨度，m。 -->
     <param name="plane_wall_min_area" value="1.5"/> <!-- 墙面投影凸包最小面积，m²。 -->
     <!-- 欧式聚类参数。 -->
-    <param name="cluster_tolerance" value="0.50"/>
-    <param name="cluster_min_size" value="3"/>
+    <param name="cluster_tolerance" value="0.30"/>
+    <param name="cluster_min_size" value="5"/>
     <param name="cluster_max_size" value="100000"/>
     <param name="track_buffer_seconds" value="5.0"/>
     <param name="world_measurement_timeout_seconds" value="5.0"/>
+    <!-- 保存有检测帧的发布图像、关联前预测、候选簇及最终关联结果。 -->
+    <param name="save_tracker" value="true"/>
+    <param name="sace_tracker_path" value="/home/SENSETIME/wenkai/RGB_IR_FUSION_ROS_YOLOv8/src/two_stream/tracker_records"/>
+    <!-- 世界坐标欧氏距离关联代价的权重，1.0 表示仅使用三维位置代价。 -->
+    <param name="world_weight" value="0.7"/>
     <!-- 三维包围盒尺寸观测标准差（m）及过程噪声标准差（m/√s）。 -->
     <param name="size_measurement_std" value="0.15"/>
     <param name="size_process_std" value="0.05"/>

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ros_yolo
@@ -25,6 +26,7 @@ struct ByteTrack3DConfig
     bool fuse_score = true;
     // Expose allocated IDs for current new tracks before temporal confirmation.
     bool return_unconfirmed_tracks = false;
+    bool record_diagnostics = false;
 
     double measurement_std = 0.30;
     double acceleration_std = 0.10;
@@ -99,6 +101,56 @@ struct ByteTrack3DResult
     std::array<double, 10> toArray() const;
 };
 
+// Copies made after prediction and before any observation update.
+struct ByteTrack3DPrediction
+{
+    int track_id = 0;
+    std::string state;
+    cv::Rect2d image_box;  // Actual association box, in current RGB pixels.
+    bool image_box_from_world = false;
+    bool has_world_xy = false;
+    bool has_world_box = false;
+    ByteTrack3DBox world_box;  // Only XY is valid when has_world_box is false.
+    cv::Vec3d velocity{0, 0, 0};
+};
+
+struct ByteTrack3DPairDiagnostic
+{
+    int stage = 0;
+    int track_id = 0;
+    std::size_t detection_index = 0;
+    std::size_t candidate_index = std::numeric_limits<std::size_t>::max();
+    bool uses_world_distance = false;
+    double distance = std::numeric_limits<double>::quiet_NaN();
+    double overlap = 0.0;
+    double cost = 0.0;
+    double assignment_threshold = 0.0;
+    bool gate_rejected = false;
+    bool matched = false;
+};
+
+struct ByteTrack3DDecision
+{
+    std::size_t detection_index = 0;
+    int track_id = 0;  // Zero means no track was assigned.
+    int stage = 0;
+    std::string action = "unassigned";  // matched, reactivated, created, unassigned.
+    std::size_t candidate_index = std::numeric_limits<std::size_t>::max();
+    bool returned = false;  // False if suppressed by confirmation or deduplication.
+};
+
+struct ByteTrack3DDiagnostics
+{
+    int frame_id = 0;
+    double timestamp_seconds = 0.0;
+    double world_weight = 0.0;
+    double world_gate = 0.0;
+    std::vector<ByteTrack3DPrediction> predictions;
+    std::vector<ByteTrack3DPairDiagnostic> pairs;
+    std::vector<ByteTrack3DDecision> decisions;
+    std::vector<int> removed_ids;
+};
+
 class BYTETracker3D
 {
 public:
@@ -125,6 +177,7 @@ public:
     void reset();
     int frameId() const;
     std::vector<int> removedTrackIds() const;  // Removed in the latest update only.
+    const ByteTrack3DDiagnostics& diagnostics() const;
 
 private:
     struct Impl;
